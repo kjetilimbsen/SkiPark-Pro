@@ -8,6 +8,7 @@ import {
   matchPreppTemperature,
   formatPreppTempBadge
 } from '../lib/catalog';
+import { WaxIcon, Camera, Search, Check, AlertTriangle, Plus } from './Icons';
 
 export default function PreppBod({
   items,
@@ -65,10 +66,11 @@ export default function PreppBod({
       <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '20px', padding: '18px' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '10px' }}>
           <div>
-            <h2 style={{ margin: 0, fontSize: '20px', fontWeight: '900', color: '#0f172a' }}>
-              🧴 Min smørebod
+            <h2 style={{ margin: 0, fontSize: '19px', fontWeight: '800', color: '#0c2941', display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <WaxIcon size={20} color="#0d9488" />
+              <span>Min smørebod</span>
             </h2>
-            <p style={{ margin: '2px 0 0 0', fontSize: '12px', color: '#64748b' }}>
+            <p style={{ margin: '3px 0 0 0', fontSize: '12px', color: '#64748b' }}>
               {loading ? 'Laster preppdatabase...' : `${items.length} oppføringer • ${ownedCount} i din private bod (deles aldri på skikort)`}
             </p>
           </div>
@@ -76,9 +78,10 @@ export default function PreppBod({
             <button
               type="button"
               onClick={onOpenScanner}
-              style={{ background: '#eff6ff', border: '1.5px solid #0284c7', color: '#0369a1', borderRadius: '10px', padding: '8px 12px', fontSize: '12px', fontWeight: '800', cursor: 'pointer' }}
+              style={{ minHeight: '44px', background: '#f0fdfa', border: '1px solid #99f6e4', color: '#0f766e', borderRadius: '10px', padding: '8px 12px', fontSize: '12px', fontWeight: '700', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
             >
-              📷 Skann strekkode
+              <Camera size={15} />
+              <span>Skann strekkode</span>
             </button>
           )}
         </div>
@@ -91,28 +94,36 @@ export default function PreppBod({
 
         {/* SØK & FILTER */}
         <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '10px' }}>
-          <input
-            type="text"
-            value={query}
-            onChange={(e) => { setQuery(e.target.value); setShowLimit(60); }}
-            placeholder="🔍 Søk navn, merke, SKU, kode eller EAN-13 (f.eks. 8022937432190)..."
-            style={{ flex: 1, minWidth: '200px', border: '1.5px solid #cbd5e1', borderRadius: '10px', padding: '10px 12px', fontSize: '14px', boxSizing: 'border-box' }}
-          />
+          <div style={{ position: 'relative', flex: 1, minWidth: '200px' }}>
+            <Search size={15} color="#64748b" style={{ position: 'absolute', left: '11px', top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none' }} />
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => { setQuery(e.target.value); setShowLimit(60); }}
+              placeholder="Søk navn, merke, SKU, kode eller EAN-13..."
+              style={{ width: '100%', minHeight: '44px', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '10px 12px 10px 34px', fontSize: '14px', boxSizing: 'border-box', color: '#0c2941' }}
+            />
+          </div>
           <button
             type="button"
             onClick={() => setOnlyOwned(!onlyOwned)}
             style={{
-              background: onlyOwned ? '#059669' : '#f1f5f9',
+              minHeight: '44px',
+              background: onlyOwned ? '#0d9488' : '#f8fafc',
               color: onlyOwned ? '#ffffff' : '#334155',
-              border: '1px solid ' + (onlyOwned ? '#059669' : '#cbd5e1'),
+              border: '1px solid ' + (onlyOwned ? '#0d9488' : '#cbd5e1'),
               borderRadius: '10px',
               padding: '9px 12px',
               fontSize: '12px',
-              fontWeight: '800',
-              cursor: 'pointer'
+              fontWeight: '700',
+              cursor: 'pointer',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '5px'
             }}
           >
-            {onlyOwned ? `✓ Kun i min bod (${ownedCount})` : `Kun i min bod (${ownedCount})`}
+            {onlyOwned && <Check size={14} />}
+            <span>Kun i min bod ({ownedCount})</span>
           </button>
         </div>
 
@@ -123,11 +134,12 @@ export default function PreppBod({
               type="button"
               onClick={() => { setCategory(c.id); setShowLimit(60); }}
               style={{
-                background: category === c.id ? '#0284c7' : '#f8fafc',
+                minHeight: '36px',
+                background: category === c.id ? '#0c2941' : '#f8fafc',
                 color: category === c.id ? '#fff' : '#334155',
-                border: '1px solid ' + (category === c.id ? '#0284c7' : '#cbd5e1'),
+                border: '1px solid ' + (category === c.id ? '#0c2941' : '#cbd5e1'),
                 borderRadius: '8px',
-                padding: '5px 10px',
+                padding: '6px 10px',
                 fontSize: '12px',
                 fontWeight: '700',
                 cursor: 'pointer'
@@ -174,8 +186,9 @@ export default function PreppBod({
         </div>
 
         {query.trim() && exactCodeCount > 1 && (
-          <div style={{ marginTop: '10px', background: '#fef3c7', border: '1.5px solid #f59e0b', color: '#92400e', padding: '10px 12px', borderRadius: '10px', fontSize: '13px', fontWeight: '700' }}>
-            Tvetydig treff: «{query.trim()}» matcher {exactCodeCount} produkter. Alle treff vises nedenfor.
+          <div style={{ marginTop: '10px', background: '#fffbeb', border: '1px solid #fcd34d', color: '#92400e', padding: '10px 12px', borderRadius: '10px', fontSize: '13px', fontWeight: '700', display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <AlertTriangle size={16} color="#b45309" style={{ flexShrink: 0 }} />
+            <span>Tvetydig treff: «{query.trim()}» matcher {exactCodeCount} produkter. Alle treff vises nedenfor.</span>
           </div>
         )}
       </div>
@@ -232,10 +245,13 @@ export default function PreppBod({
                   fontWeight: '700',
                   padding: '2px 6px',
                   borderRadius: '6px',
-                  background: tMatch.matched ? '#dcfce7' : (item.temperatureStatus === 'specified' ? '#e0f2fe' : '#f1f5f9'),
-                  color: tMatch.matched ? '#166534' : (item.temperatureStatus === 'specified' ? '#0369a1' : '#64748b')
+                  background: tMatch.matched ? '#ccfbf1' : (item.temperatureStatus === 'specified' ? '#f0fdfa' : '#f1f5f9'),
+                  color: tMatch.matched ? '#115e59' : (item.temperatureStatus === 'specified' ? '#0f766e' : '#64748b'),
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '4px'
                 }}>
-                  {tMatch.matched ? `✓ Match (${tMatch.reason})` : formatPreppTempBadge(item)}
+                  {tMatch.matched ? (<><Check size={12} /><span>Match ({tMatch.reason})</span></>) : formatPreppTempBadge(item)}
                 </span>
                 {item.pattern && <span style={{ fontSize: '11px', color: '#475569' }}>Mønster: {item.pattern}</span>}
                 {item.widthMm && <span style={{ fontSize: '11px', color: '#475569' }}>{item.widthMm} mm</span>}
@@ -250,17 +266,21 @@ export default function PreppBod({
                   type="button"
                   onClick={() => onUpdateInventory(item.id, { ...inv, owned: !inv.owned, qty: inv.qty || 1 })}
                   style={{
-                    background: inv.owned ? '#059669' : '#f1f5f9',
-                    color: inv.owned ? '#ffffff' : '#0f172a',
-                    border: '1px solid ' + (inv.owned ? '#059669' : '#cbd5e1'),
+                    minHeight: '36px',
+                    background: inv.owned ? '#0d9488' : '#f8fafc',
+                    color: inv.owned ? '#ffffff' : '#0c2941',
+                    border: '1px solid ' + (inv.owned ? '#0d9488' : '#cbd5e1'),
                     borderRadius: '8px',
-                    padding: '5px 10px',
+                    padding: '6px 10px',
                     fontSize: '11px',
-                    fontWeight: '800',
-                    cursor: 'pointer'
+                    fontWeight: '700',
+                    cursor: 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '4px'
                   }}
                 >
-                  {inv.owned ? '✓ I min bod' : '+ Legg i bod'}
+                  {inv.owned ? (<><Check size={13} /><span>I min bod</span></>) : (<><Plus size={13} /><span>Legg i bod</span></>)}
                 </button>
                 {inv.owned && (
                   <input

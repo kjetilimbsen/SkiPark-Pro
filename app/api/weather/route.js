@@ -1,28 +1,28 @@
 import { NextResponse } from 'next/server';
 
 const SYMBOL_TRANSLATIONS = {
-  clearsky_day: { text: "Klarvær", icon: "☀️" },
-  clearsky_night: { text: "Klart", icon: "🌙" },
-  fair_day: { text: "Lettskyet", icon: "🌤️" },
-  fair_night: { text: "Lettskyet", icon: "🌤️" },
-  partlycloudy_day: { text: "Delvis skyet", icon: "⛅" },
-  partlycloudy_night: { text: "Delvis skyet", icon: "⛅" },
-  cloudy: { text: "Overskyet", icon: "☁️" },
-  lightrainshowers_day: { text: "Lette regnbyger", icon: "🌦️" },
-  rainshowers_day: { text: "Regnbyger", icon: "🌧️" },
-  heavyrainshowers_day: { text: "Kraftige regnbyger", icon: "🌧️" },
-  lightrain: { text: "Lett regn", icon: "🌧️" },
-  rain: { text: "Regn", icon: "🌧️" },
-  heavyrain: { text: "Kraftig regn", icon: "🌧️" },
-  lightsleet: { text: "Lett sludd", icon: "🌨️" },
-  sleet: { text: "Sludd", icon: "🌨️" },
-  heavysleet: { text: "Kraftig sludd", icon: "🌨️" },
-  lightsnow: { text: "Lett snøvær", icon: "🌨️" },
-  snow: { text: "Snøvær", icon: "❄️" },
-  heavysnow: { text: "Tett snøvær", icon: "❄️" },
-  lightsnowshowers_day: { text: "Lette snøbyger", icon: "🌨️" },
-  snowshowers_day: { text: "Snøbyger", icon: "🌨️" },
-  fog: { text: "Tåke", icon: "🌫️" }
+  clearsky_day: { text: "Klarvær" },
+  clearsky_night: { text: "Klart" },
+  fair_day: { text: "Lettskyet" },
+  fair_night: { text: "Lettskyet" },
+  partlycloudy_day: { text: "Delvis skyet" },
+  partlycloudy_night: { text: "Delvis skyet" },
+  cloudy: { text: "Overskyet" },
+  lightrainshowers_day: { text: "Lette regnbyger" },
+  rainshowers_day: { text: "Regnbyger" },
+  heavyrainshowers_day: { text: "Kraftige regnbyger" },
+  lightrain: { text: "Lett regn" },
+  rain: { text: "Regn" },
+  heavyrain: { text: "Kraftig regn" },
+  lightsleet: { text: "Lett sludd" },
+  sleet: { text: "Sludd" },
+  heavysleet: { text: "Kraftig sludd" },
+  lightsnow: { text: "Lett snøvær" },
+  snow: { text: "Snøvær" },
+  heavysnow: { text: "Tett snøvær" },
+  lightsnowshowers_day: { text: "Lette snøbyger" },
+  snowshowers_day: { text: "Snøbyger" },
+  fog: { text: "Tåke" }
 };
 
 export async function GET(req) {
@@ -55,7 +55,7 @@ export async function GET(req) {
 
     const rawSymbol = next1?.summary?.symbol_code || next6?.summary?.symbol_code || "fair_day";
     const cleanSymbol = rawSymbol.replace(/_polartwilight/, '');
-    const meta = SYMBOL_TRANSLATIONS[cleanSymbol] || { text: "Opphold", icon: "🌤️" };
+    const meta = SYMBOL_TRANSLATIONS[cleanSymbol] || { text: "Opphold" };
 
     const precipitation = next1?.details?.precipitation_amount ?? next6?.details?.precipitation_amount ?? 0;
 
@@ -66,7 +66,6 @@ export async function GET(req) {
       precipitation: Math.round(precipitation * 10) / 10,
       symbolCode: rawSymbol,
       conditionText: meta.text,
-      conditionIcon: meta.icon,
       updatedAt: new Date().toISOString()
     });
 
@@ -77,9 +76,8 @@ export async function GET(req) {
       humidity: 82,
       windSpeed: 2.4,
       precipitation: 0.0,
-      symbolCode: "partlycloudy_day",
+      symbolCode: "lightsnow",
       conditionText: "Vintervær (frakoblet)",
-      conditionIcon: "❄️",
       isFallback: true,
       error: err.message
     });

@@ -2,6 +2,7 @@
 
 import { useState, useMemo } from 'react';
 import { searchSkisCatalog } from '../lib/catalog';
+import { Check, ArrowLeft } from './Icons';
 
 export default function SkiCatalogPicker({ catalog, loading, error, onConfirmVariant, onSwitchToManual }) {
   const [brandFilter, setBrandFilter] = useState("Alle");
@@ -105,9 +106,9 @@ export default function SkiCatalogPicker({ catalog, loading, error, onConfirmVar
                 onClick={() => { setBrandFilter(b); resetPaging(); }}
                 style={{
                   minHeight: '36px',
-                  background: brandFilter === b ? '#0284c7' : '#ffffff',
+                  background: brandFilter === b ? '#0c2941' : '#ffffff',
                   color: brandFilter === b ? '#ffffff' : '#334155',
-                  border: `1px solid ${brandFilter === b ? '#0284c7' : '#cbd5e1'}`,
+                  border: `1px solid ${brandFilter === b ? '#0c2941' : '#cbd5e1'}`,
                   padding: '6px 10px',
                   borderRadius: '8px',
                   fontSize: '12px',
@@ -195,7 +196,7 @@ export default function SkiCatalogPicker({ catalog, loading, error, onConfirmVar
                   <button
                     type="button"
                     onClick={() => setVisibleLimit(prev => prev + 8)}
-                    style={{ minHeight: '44px', background: '#eff6ff', border: '1px solid #93c5fd', color: '#0369a1', borderRadius: '10px', padding: '8px 12px', fontSize: '13px', fontWeight: '800', cursor: 'pointer' }}
+                    style={{ minHeight: '44px', background: '#f0fdfa', border: '1px solid #99f6e4', color: '#0f766e', borderRadius: '10px', padding: '8px 12px', fontSize: '13px', fontWeight: '700', cursor: 'pointer' }}
                   >
                     Vis flere ({remainingCount} gjenstår)
                   </button>
@@ -234,9 +235,10 @@ export default function SkiCatalogPicker({ catalog, loading, error, onConfirmVar
             <button
               type="button"
               onClick={() => { setSelectedModel(null); setSelectedVariantIdx(null); }}
-              style={{ minHeight: '44px', background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '6px 12px', fontSize: '12px', fontWeight: '700', cursor: 'pointer' }}
+              style={{ minHeight: '44px', background: '#ffffff', border: '1px solid #cbd5e1', color: '#0c2941', borderRadius: '10px', padding: '6px 12px', fontSize: '12px', fontWeight: '700', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
             >
-              ← Tilbake
+              <ArrowLeft size={14} />
+              <span>Tilbake</span>
             </button>
           </div>
 
@@ -250,16 +252,17 @@ export default function SkiCatalogPicker({ catalog, loading, error, onConfirmVar
                   onClick={() => setSelectedVariantIdx(idx)}
                   style={{
                     minHeight: '48px',
-                    background: active ? '#e0f2fe' : '#ffffff',
-                    border: active ? '2px solid #0284c7' : '1px solid #cbd5e1',
+                    background: active ? '#f0fdfa' : '#ffffff',
+                    border: active ? '2px solid #0d9488' : '1px solid #cbd5e1',
                     borderRadius: '10px',
                     padding: '9px 11px',
                     textAlign: 'left',
                     cursor: 'pointer'
                   }}
                 >
-                  <div style={{ fontSize: '13px', fontWeight: '800', color: '#0f172a' }}>
-                    {active ? '✓ ' : ''}{v.label || (v.lengthCm ? `${v.lengthCm} cm` : 'Variant')} {v.style ? `(${v.style})` : ''}
+                  <div style={{ fontSize: '13px', fontWeight: '700', color: '#0c2941', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    {active && <Check size={14} color="#0d9488" />}
+                    <span>{v.label || (v.lengthCm ? `${v.lengthCm} cm` : 'Variant')} {v.style ? `(${v.style})` : ''}</span>
                   </div>
                   <div style={{ fontSize: '11px', color: '#475569' }}>
                     {v.lengthCm ? `Lengde: ${v.lengthCm} cm` : 'Lengde ikke oppgitt'}
@@ -275,9 +278,10 @@ export default function SkiCatalogPicker({ catalog, loading, error, onConfirmVar
           <button
             type="button"
             onClick={handleConfirm}
-            style={{ minHeight: '46px', background: '#0284c7', color: '#ffffff', border: 'none', borderRadius: '10px', padding: '11px', fontSize: '14px', fontWeight: '800', cursor: 'pointer' }}
+            style={{ minHeight: '46px', background: '#0c2941', color: '#ffffff', border: 'none', borderRadius: '10px', padding: '11px', fontSize: '14px', fontWeight: '700', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
           >
-            ✓ Bekreft {selectedVariantIdx !== null ? 'valgt variant' : 'modell uten variant'}
+            <Check size={16} color="#2dd4bf" />
+            <span>Bekreft {selectedVariantIdx !== null ? 'valgt variant' : 'modell uten variant'}</span>
           </button>
         </div>
       )}

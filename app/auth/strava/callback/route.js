@@ -11,7 +11,7 @@ export async function GET(req) {
         <!DOCTYPE html>
         <html>
           <body style="font-family:system-ui;text-align:center;padding:40px;background:#f8fafc;color:#0f172a;">
-            <h2>❌ Strava-innlogging avbrutt</h2>
+            <h2>Strava-innlogging avbrutt</h2>
             <p style="color:#64748b;">${error || 'Ingen autorisasjonskode mottatt fra Strava.'}</p>
             <script>
               setTimeout(() => window.close(), 3000);
@@ -33,7 +33,7 @@ export async function GET(req) {
         <!DOCTYPE html>
         <html>
           <body style="font-family:system-ui;text-align:center;padding:40px;background:#f8fafc;color:#0f172a;">
-            <h2>⚠️ Strava API-nøkler mangler</h2>
+            <h2>Strava API-nøkler mangler</h2>
             <p style="color:#64748b;">Vennligst oppgi STRAVA_CLIENT_ID og STRAVA_CLIENT_SECRET i Vercel eller i appen.</p>
           </body>
         </html>
@@ -58,7 +58,7 @@ export async function GET(req) {
         <!DOCTYPE html>
         <html>
           <body style="font-family:system-ui;text-align:center;padding:40px;background:#f8fafc;color:#0f172a;">
-            <h2>❌ Strava token-feil (${tokenRes.status})</h2>
+            <h2>Strava token-feil (${tokenRes.status})</h2>
             <p>${errText}</p>
           </body>
         </html>
@@ -92,9 +92,9 @@ export async function GET(req) {
         </head>
         <body style="font-family:system-ui;text-align:center;padding:40px;background:#fff7ed;color:#9a3412;">
           <div style="max-width:360px;margin:40px auto;background:#fff;padding:30px;border-radius:18px;box-shadow:0 10px 25px rgba(0,0,0,0.08);border:1px solid #fed7aa;">
-            <div style="font-size:40px;margin-bottom:12px;">✅</div>
-            <h3 style="margin:0 0 8px 0;color:#c2410c;">Tilkoblet Strava!</h3>
-            <p style="font-size:14px;color:#7c2d12;margin:0 0 16px 0;">Velkommen, <strong>${athleteName}</strong>. Vindu lukkes straks...</p>
+            <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="#0d9488" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style="margin:0 auto 12px;display:block;"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>
+            <h3 style="margin:0 0 8px 0;color:#0c2941;">Tilkoblet Strava</h3>
+            <p style="font-size:14px;color:#475569;margin:0 0 16px 0;">Velkommen, <strong>${athleteName}</strong>. Vinduet lukkes straks...</p>
           </div>
           <script>
             try {

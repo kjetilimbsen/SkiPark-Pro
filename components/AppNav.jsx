@@ -1,9 +1,9 @@
 'use client';
 
-import { Sparkles, List, Clock, User } from 'lucide-react';
+import { Compass, List, Clock, User } from 'lucide-react';
 
 const NAV_ITEMS = [
-  { id: 'recommender', label: 'I dag', Icon: Sparkles },
+  { id: 'recommender', label: 'I dag', Icon: Compass },
   { id: 'park', label: 'Mine ski', Icon: List },
   { id: 'history', label: 'Historikk', Icon: Clock },
   { id: 'profile', label: 'Profil', Icon: User },
@@ -77,8 +77,8 @@ export default function AppNav({ activeTab, onSelect, placement = 'both', skiCou
           -webkit-tap-highlight-color: transparent;
         }
         .sp-bottom-btn[data-active="true"] {
-          color: #0284c7;
-          background: #f0f9ff;
+          color: #0c2941;
+          background: #f0fdfa;
         }
         .sp-bottom-btn[data-active="true"]::before {
           content: "";
@@ -87,7 +87,7 @@ export default function AppNav({ activeTab, onSelect, placement = 'both', skiCou
           left: 22%;
           right: 22%;
           height: 3px;
-          background: #0284c7;
+          background: #0d9488;
           border-radius: 0 0 3px 3px;
         }
         .sp-tap {
@@ -132,9 +132,9 @@ export default function AppNav({ activeTab, onSelect, placement = 'both', skiCou
             color: #0f172a;
           }
           .sp-desktop-btn[data-active="true"] {
-            background: #0284c7;
+            background: #0c2941;
             color: #ffffff;
-            box-shadow: 0 2px 8px rgba(2, 132, 199, 0.25);
+            box-shadow: 0 2px 8px rgba(12, 41, 65, 0.22);
           }
           .sp-bottom-nav {
             display: none;

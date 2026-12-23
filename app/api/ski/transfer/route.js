@@ -25,7 +25,7 @@ export async function POST(req) {
 
     return NextResponse.json({
       success: true,
-      message: '✓ Eierskifte godkjent! Skiparet er overført til din stall.',
+      message: 'Eierskifte godkjent. Skiparet er overført til din stall.',
       ski: sanitizeSkiForShare(result.ski)
     });
   } catch (err) {

@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { X } from './Icons';
 
 const TIP_DISMISSED_KEY = 'skipark_pwa_tip_dismissed';
 
@@ -218,12 +219,14 @@ export function PWAInstallTip({ pwa }) {
             border: 'none',
             borderRadius: '10px',
             fontSize: '16px',
-            fontWeight: '700',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
             cursor: 'pointer',
             flexShrink: 0,
           }}
         >
-          ✕
+          <X size={18} strokeWidth={2.2} />
         </button>
       </div>
 
