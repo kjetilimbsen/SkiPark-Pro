@@ -32,6 +32,11 @@ import {
   isRealCloudUser,
   makeUuid,
   resolveAthleteUuid,
+  validateAthleteForm,
+  getDefaultActiveMember,
+  applySetDefaultMember,
+  applyArchiveMember,
+  applyRestoreMember,
   buildSafeOfferSnapshot,
   toAthleteRow,
   fromAthleteRow,
@@ -1492,7 +1497,13 @@ export default function Home() {
   const [showAddMember, setShowAddMember] = useState(false);
   const [newMemberName, setNewMemberName] = useState("");
   const [newMemberWeight, setNewMemberWeight] = useState("");
+  const [newMemberHeight, setNewMemberHeight] = useState("");
+  const [newMemberBirthYear, setNewMemberBirthYear] = useState("");
+  const [newMemberClub, setNewMemberClub] = useState("");
   const [addMemberError, setAddMemberError] = useState("");
+  const [editingMember, setEditingMember] = useState(null);
+  const [editMemberError, setEditMemberError] = useState("");
+  const [showArchivedMembers, setShowArchivedMembers] = useState(false);
 
   // Skipark
   const [skis, setSkis] = useState([]);
@@ -1571,7 +1582,9 @@ export default function Home() {
   const detailSkiselectorFileInputRef = useRef(null);
   const registerBrandInputRef = useRef(null);
 
-  const currentMember = members.find(m => m.id === activeMemberId) || members[0] || { id: "", name: "Meg", weightKg: 75 };
+  const activeMembers = members.filter(m => !m.archived);
+  const archivedMembers = members.filter(m => m.archived);
+  const currentMember = activeMembers.find(m => m.id === activeMemberId) || getDefaultActiveMember(members) || { id: "", name: "Meg", weightKg: 75 };
   const isCloudMode = Boolean(supabase && isRealCloudUser(user));
 
   useEffect(() => { membersRef.current = members; }, [members]);
@@ -1614,7 +1627,9 @@ export default function Home() {
       setMembers(nextMembers);
       if (scope) localStorage.setItem(getScopedKey(scope, "members"), JSON.stringify(nextMembers));
 
-      const validActive = nextMembers.find(m => m.id === activeMemberIdRef.current)?.id || nextMembers[0]?.id || "";
+      const currentActiveValid = nextMembers.find(m => m.id === activeMemberIdRef.current && !m.archived)?.id;
+      const defaultActiveId = getDefaultActiveMember(nextMembers)?.id || "";
+      const validActive = currentActiveValid || defaultActiveId;
       activeMemberIdRef.current = validActive;
       setActiveMemberId(validActive);
       if (scope && validActive) localStorage.setItem(getScopedKey(scope, "active_member"), validActive);
@@ -1886,7 +1901,13 @@ export default function Home() {
     setShowAddMember(false);
     setNewMemberName("");
     setNewMemberWeight("");
+    setNewMemberHeight("");
+    setNewMemberBirthYear("");
+    setNewMemberClub("");
     setAddMemberError("");
+    setEditingMember(null);
+    setEditMemberError("");
+    setShowArchivedMembers(false);
     setShowStravaModal(false);
     setShowStravaConfigModal(false);
     setShowImportPassportModal(false);
@@ -1938,18 +1959,20 @@ export default function Home() {
     }
     if (loadedMembers.length === 0) {
       if (isDemo) {
-        loadedMembers = INITIAL_MEMBERS;
+        loadedMembers = INITIAL_MEMBERS.map((m, i) => ({ ...m, isDefault: i === 0, archived: false }));
       } else {
         const displayName = user?.user_metadata?.full_name?.split(" ")[0] || user?.email?.split("@")[0] || "Meg";
         const defaultAthleteId = isRealCloudUser(user) ? resolveAthleteUuid("default", user.id) : `m-${scope}`;
-        loadedMembers = [{ id: defaultAthleteId, name: displayName, weightKg: 75 }];
+        loadedMembers = [{ id: defaultAthleteId, name: displayName, weightKg: 75, heightCm: null, birthYear: null, club: "", isDefault: true, archived: false }];
         localStorage.setItem(getScopedKey(scope, "members"), JSON.stringify(loadedMembers));
       }
     }
     setMembers(loadedMembers);
 
-    const savedActiveMember = localStorage.getItem(getScopedKey(scope, "active_member"));
-    const validActiveMember = loadedMembers.find(m => m.id === savedActiveMember)?.id || loadedMembers[0]?.id || "";
+    // Velg én standardløper per konto ved oppstart (ikke overstyr manuelt bytte under økten)
+    const defaultAtStartup = getDefaultActiveMember(loadedMembers);
+    const validActiveMember = defaultAtStartup?.id || "";
+    activeMemberIdRef.current = validActiveMember;
     setActiveMemberId(validActiveMember);
 
     // Ski
@@ -2445,34 +2468,87 @@ export default function Home() {
     }
   };
 
-  const handleAddMember = (name, weight) => {
-    const cleanName = String(name || "").trim();
-    const parsedWeight = parseOptionalNumber(weight);
-    if (!cleanName) {
-      setAddMemberError("Skriv inn navn på løper.");
+  const handleAddMember = () => {
+    const check = validateAthleteForm({
+      name: newMemberName,
+      weightKg: newMemberWeight,
+      heightCm: newMemberHeight,
+      birthYear: newMemberBirthYear,
+      club: newMemberClub
+    });
+    if (!check.ok) {
+      setAddMemberError(check.error);
       return false;
     }
-    if (parsedWeight === null || Number.isNaN(parsedWeight) || parsedWeight <= 0) {
-      setAddMemberError("Oppgi en gyldig vekt i kg (over 0).");
-      return false;
-    }
-    const newM = { id: makeUuid(), name: cleanName, weightKg: parsedWeight };
+    const hasActiveDefault = members.some(m => !m.archived && m.isDefault === true);
+    const newM = {
+      id: makeUuid(),
+      ...check.normalized,
+      isDefault: !hasActiveDefault,
+      archived: false,
+      archivedAt: null
+    };
     const updated = [...members, newM];
     persistMembers(updated);
     persistActiveMember(newM.id);
     setSelectedSkiId(null);
     setNewMemberName("");
     setNewMemberWeight("");
+    setNewMemberHeight("");
+    setNewMemberBirthYear("");
+    setNewMemberClub("");
     setAddMemberError("");
     setShowAddMember(false);
     return true;
   };
 
-  const handleUpdateCurrentWeight = (newWeight) => {
-    const val = parseOptionalNumber(newWeight);
-    if (val === null || Number.isNaN(val) || val <= 0) return;
-    const updated = members.map(m => m.id === activeMemberId ? { ...m, weightKg: val } : m);
+  const handleSaveEditedMember = (e) => {
+    e.preventDefault();
+    if (!editingMember) return false;
+    const check = validateAthleteForm(editingMember);
+    if (!check.ok) {
+      setEditMemberError(check.error);
+      return false;
+    }
+    const updated = members.map(m => m.id === editingMember.id ? {
+      ...m,
+      ...check.normalized
+    } : m);
     persistMembers(updated);
+    setEditingMember(null);
+    setEditMemberError("");
+    return true;
+  };
+
+  const handleSetDefaultMember = (targetId) => {
+    const res = applySetDefaultMember(members, targetId);
+    if (!res.ok) return alert(res.error);
+    persistMembers(res.members);
+  };
+
+  const handleArchiveMember = (member) => {
+    const activeCount = members.filter(m => !m.archived).length;
+    if (activeCount <= 1) {
+      return alert("Kan ikke arkivere den siste aktive løperen.");
+    }
+    const msg = member.isDefault
+      ? `Arkivere standardløperen «${member.name}»? Ski og historikk beholdes, og en annen aktiv løper blir ny standard.`
+      : `Arkivere «${member.name}»? Ski og historikk beholdes, og løperen kan gjenopprettes senere.`;
+    if (!window.confirm(msg)) return;
+    const res = applyArchiveMember(members, member.id);
+    if (!res.ok) return alert(res.error);
+    persistMembers(res.members);
+    if (activeMemberId === member.id && res.nextDefaultId) {
+      persistActiveMember(res.nextDefaultId);
+      setSelectedSkiId(null);
+      setHistorySkiFilter("all");
+    }
+  };
+
+  const handleRestoreMember = (targetId) => {
+    const res = applyRestoreMember(members, targetId);
+    if (!res.ok) return alert(res.error);
+    persistMembers(res.members);
   };
 
   const handleAddCustomSpot = (name, lat, lon) => {
@@ -3708,7 +3784,7 @@ export default function Home() {
             }}
             style={{ background: '#f8fafc', border: '1.5px solid #cbd5e1', color: '#0f172a', padding: '8px 10px', borderRadius: '12px', fontSize: '13px', fontWeight: '700', cursor: 'pointer', minWidth: 0 }}
           >
-            {members.map(m => (
+            {activeMembers.map(m => (
               <option key={m.id} value={m.id}>{m.name} ({m.weightKg} kg)</option>
             ))}
           </select>
@@ -4494,7 +4570,7 @@ export default function Home() {
                     style={{ flex: 1, padding: '8px', borderRadius: '8px', border: '1px solid #cbd5e1', fontWeight: 'bold', fontSize: '13px' }}
                   >
                     <option value="">Velg familiemedlem...</option>
-                    {members.map(m => (
+                    {activeMembers.map(m => (
                       <option key={m.id} value={m.id}>{m.name} ({m.weightKg} kg)</option>
                     ))}
                     <option value="all">Fellespar / Alle</option>
@@ -4566,7 +4642,7 @@ export default function Home() {
                       onChange={(e) => setClaimAthleteId(e.target.value)}
                       style={{ width: '100%', minHeight: '44px', padding: '10px 12px', borderRadius: '10px', border: '1.5px solid #cbd5e1', fontSize: '13px', fontWeight: '700', boxSizing: 'border-box' }}
                     >
-                      {members.map(m => (
+                      {activeMembers.map(m => (
                         <option key={m.id} value={m.id}>{m.name} ({m.weightKg} kg)</option>
                       ))}
                     </select>
@@ -4720,7 +4796,7 @@ export default function Home() {
         {/* MODAL FOR Å LEGGE TIL NY LØPER */}
         {showAddMember && (
           <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.65)', zIndex: 99999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}>
-            <div style={{ background: '#ffffff', borderRadius: '22px', padding: '22px', maxWidth: '420px', width: '100%', boxShadow: '0 20px 40px rgba(0,0,0,0.25)', border: '1.5px solid #059669' }}>
+            <div style={{ background: '#ffffff', borderRadius: '22px', padding: '22px', maxWidth: '440px', width: '100%', maxHeight: '90vh', overflowY: 'auto', boxShadow: '0 20px 40px rgba(0,0,0,0.25)', border: '1.5px solid #059669' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
                 <h3 style={{ margin: 0, fontSize: '19px', fontWeight: '900', color: '#0f172a' }}>
                   Legg til løper
@@ -4729,7 +4805,7 @@ export default function Home() {
                   type="button"
                   onClick={() => { setShowAddMember(false); setAddMemberError(""); }}
                   aria-label="Lukk dialog"
-                  style={{ background: '#f1f5f9', border: 'none', borderRadius: '8px', width: '36px', height: '36px', fontSize: '16px', cursor: 'pointer' }}
+                  style={{ background: '#f1f5f9', border: 'none', borderRadius: '8px', minWidth: '44px', minHeight: '44px', fontSize: '16px', cursor: 'pointer' }}
                 >
                   ✕
                 </button>
@@ -4738,13 +4814,13 @@ export default function Home() {
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  handleAddMember(newMemberName, newMemberWeight);
+                  handleAddMember();
                 }}
-                style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}
+                style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}
               >
                 <div>
                   <label style={{ display: 'block', fontSize: '13px', fontWeight: '800', color: '#0f172a', marginBottom: '5px' }}>
-                    Navn
+                    Navn *
                   </label>
                   <input
                     type="text"
@@ -4753,23 +4829,67 @@ export default function Home() {
                     placeholder="F.eks. Anna eller Martin"
                     value={newMemberName}
                     onChange={(e) => { setNewMemberName(e.target.value); if (addMemberError) setAddMemberError(""); }}
-                    style={{ width: '100%', padding: '12px 14px', borderRadius: '12px', border: '1.5px solid #cbd5e1', fontSize: '16px', boxSizing: 'border-box' }}
+                    style={{ width: '100%', minHeight: '44px', padding: '10px 14px', borderRadius: '12px', border: '1.5px solid #cbd5e1', fontSize: '16px', boxSizing: 'border-box' }}
                   />
                 </div>
 
-                <div>
-                  <label style={{ display: 'block', fontSize: '13px', fontWeight: '800', color: '#0f172a', marginBottom: '5px' }}>
-                    Vekt (kg)
-                  </label>
-                  <input
-                    type="text"
-                    inputMode="decimal"
-                    required
-                    placeholder="F.eks. 68"
-                    value={newMemberWeight}
-                    onChange={(e) => { setNewMemberWeight(e.target.value); if (addMemberError) setAddMemberError(""); }}
-                    style={{ width: '100%', padding: '12px 14px', borderRadius: '12px', border: '1.5px solid #cbd5e1', fontSize: '16px', boxSizing: 'border-box' }}
-                  />
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '13px', fontWeight: '800', color: '#0f172a', marginBottom: '5px' }}>
+                      Vekt (kg) *
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      required
+                      placeholder="F.eks. 68"
+                      value={newMemberWeight}
+                      onChange={(e) => { setNewMemberWeight(e.target.value); if (addMemberError) setAddMemberError(""); }}
+                      style={{ width: '100%', minHeight: '44px', padding: '10px 12px', borderRadius: '12px', border: '1.5px solid #cbd5e1', fontSize: '16px', boxSizing: 'border-box' }}
+                    />
+                  </div>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '13px', fontWeight: '700', color: '#334155', marginBottom: '5px' }}>
+                      Høyde (cm, valgfritt)
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      placeholder="F.eks. 178"
+                      value={newMemberHeight}
+                      onChange={(e) => { setNewMemberHeight(e.target.value); if (addMemberError) setAddMemberError(""); }}
+                      style={{ width: '100%', minHeight: '44px', padding: '10px 12px', borderRadius: '12px', border: '1.5px solid #cbd5e1', fontSize: '16px', boxSizing: 'border-box' }}
+                    />
+                  </div>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '13px', fontWeight: '700', color: '#334155', marginBottom: '5px' }}>
+                      Fødselsår (valgfritt)
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={4}
+                      placeholder="F.eks. 1995"
+                      value={newMemberBirthYear}
+                      onChange={(e) => { setNewMemberBirthYear(e.target.value); if (addMemberError) setAddMemberError(""); }}
+                      style={{ width: '100%', minHeight: '44px', padding: '10px 12px', borderRadius: '12px', border: '1.5px solid #cbd5e1', fontSize: '16px', boxSizing: 'border-box' }}
+                    />
+                  </div>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '13px', fontWeight: '700', color: '#334155', marginBottom: '5px' }}>
+                      Klubb (valgfritt)
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="F.eks. Kjelsås IL"
+                      value={newMemberClub}
+                      onChange={(e) => { setNewMemberClub(e.target.value); if (addMemberError) setAddMemberError(""); }}
+                      style={{ width: '100%', minHeight: '44px', padding: '10px 12px', borderRadius: '12px', border: '1.5px solid #cbd5e1', fontSize: '16px', boxSizing: 'border-box' }}
+                    />
+                  </div>
                 </div>
 
                 {addMemberError && (
@@ -4781,14 +4901,131 @@ export default function Home() {
                 <div style={{ display: 'flex', gap: '10px', marginTop: '4px' }}>
                   <button
                     type="submit"
-                    style={{ flex: 1, background: '#059669', color: '#ffffff', border: 'none', padding: '13px', borderRadius: '12px', fontWeight: '800', fontSize: '15px', cursor: 'pointer' }}
+                    style={{ flex: 1, minHeight: '48px', background: '#059669', color: '#ffffff', border: 'none', padding: '12px', borderRadius: '12px', fontWeight: '800', fontSize: '15px', cursor: 'pointer' }}
                   >
                     Lagre løper
                   </button>
                   <button
                     type="button"
                     onClick={() => { setShowAddMember(false); setAddMemberError(""); }}
-                    style={{ background: '#f1f5f9', color: '#475569', border: 'none', padding: '13px 16px', borderRadius: '12px', fontWeight: '700', fontSize: '14px', cursor: 'pointer' }}
+                    style={{ minHeight: '48px', background: '#f1f5f9', color: '#475569', border: 'none', padding: '12px 16px', borderRadius: '12px', fontWeight: '700', fontSize: '14px', cursor: 'pointer' }}
+                  >
+                    Avbryt
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
+
+        {/* MODAL FOR Å REDIGERE LØPER */}
+        {editingMember && (
+          <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.65)', zIndex: 99999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}>
+            <div style={{ background: '#ffffff', borderRadius: '22px', padding: '22px', maxWidth: '440px', width: '100%', maxHeight: '90vh', overflowY: 'auto', boxShadow: '0 20px 40px rgba(0,0,0,0.25)', border: '1.5px solid #0284c7' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
+                <h3 style={{ margin: 0, fontSize: '19px', fontWeight: '900', color: '#0f172a' }}>
+                  Rediger løper
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => { setEditingMember(null); setEditMemberError(""); }}
+                  aria-label="Lukk dialog"
+                  style={{ background: '#f1f5f9', border: 'none', borderRadius: '8px', minWidth: '44px', minHeight: '44px', fontSize: '16px', cursor: 'pointer' }}
+                >
+                  ✕
+                </button>
+              </div>
+
+              <form onSubmit={handleSaveEditedMember} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                <div>
+                  <label style={{ display: 'block', fontSize: '13px', fontWeight: '800', color: '#0f172a', marginBottom: '5px' }}>
+                    Navn *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    autoFocus
+                    value={editingMember.name}
+                    onChange={(e) => { setEditingMember({ ...editingMember, name: e.target.value }); if (editMemberError) setEditMemberError(""); }}
+                    style={{ width: '100%', minHeight: '44px', padding: '10px 14px', borderRadius: '12px', border: '1.5px solid #cbd5e1', fontSize: '16px', boxSizing: 'border-box' }}
+                  />
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '13px', fontWeight: '800', color: '#0f172a', marginBottom: '5px' }}>
+                      Vekt (kg) *
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      required
+                      value={editingMember.weightKg}
+                      onChange={(e) => { setEditingMember({ ...editingMember, weightKg: e.target.value }); if (editMemberError) setEditMemberError(""); }}
+                      style={{ width: '100%', minHeight: '44px', padding: '10px 12px', borderRadius: '12px', border: '1.5px solid #cbd5e1', fontSize: '16px', boxSizing: 'border-box' }}
+                    />
+                  </div>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '13px', fontWeight: '700', color: '#334155', marginBottom: '5px' }}>
+                      Høyde (cm, valgfritt)
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      placeholder="Valgfritt"
+                      value={editingMember.heightCm}
+                      onChange={(e) => { setEditingMember({ ...editingMember, heightCm: e.target.value }); if (editMemberError) setEditMemberError(""); }}
+                      style={{ width: '100%', minHeight: '44px', padding: '10px 12px', borderRadius: '12px', border: '1.5px solid #cbd5e1', fontSize: '16px', boxSizing: 'border-box' }}
+                    />
+                  </div>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '13px', fontWeight: '700', color: '#334155', marginBottom: '5px' }}>
+                      Fødselsår (valgfritt)
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={4}
+                      placeholder="Valgfritt"
+                      value={editingMember.birthYear}
+                      onChange={(e) => { setEditingMember({ ...editingMember, birthYear: e.target.value }); if (editMemberError) setEditMemberError(""); }}
+                      style={{ width: '100%', minHeight: '44px', padding: '10px 12px', borderRadius: '12px', border: '1.5px solid #cbd5e1', fontSize: '16px', boxSizing: 'border-box' }}
+                    />
+                  </div>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '13px', fontWeight: '700', color: '#334155', marginBottom: '5px' }}>
+                      Klubb (valgfritt)
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="Valgfritt"
+                      value={editingMember.club}
+                      onChange={(e) => { setEditingMember({ ...editingMember, club: e.target.value }); if (editMemberError) setEditMemberError(""); }}
+                      style={{ width: '100%', minHeight: '44px', padding: '10px 12px', borderRadius: '12px', border: '1.5px solid #cbd5e1', fontSize: '16px', boxSizing: 'border-box' }}
+                    />
+                  </div>
+                </div>
+
+                {editMemberError && (
+                  <div style={{ background: '#fef2f2', border: '1px solid #fecaca', color: '#b91c1c', padding: '10px 12px', borderRadius: '10px', fontSize: '13px', fontWeight: '700' }}>
+                    {editMemberError}
+                  </div>
+                )}
+
+                <div style={{ display: 'flex', gap: '10px', marginTop: '4px' }}>
+                  <button
+                    type="submit"
+                    style={{ flex: 1, minHeight: '48px', background: '#0284c7', color: '#ffffff', border: 'none', padding: '12px', borderRadius: '12px', fontWeight: '800', fontSize: '15px', cursor: 'pointer' }}
+                  >
+                    Lagre endringer
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setEditingMember(null); setEditMemberError(""); }}
+                    style={{ minHeight: '48px', background: '#f1f5f9', color: '#475569', border: 'none', padding: '12px 16px', borderRadius: '12px', fontWeight: '700', fontSize: '14px', cursor: 'pointer' }}
                   >
                     Avbryt
                   </button>
@@ -5868,6 +6105,9 @@ export default function Home() {
                     setAddMemberError("");
                     setNewMemberName("");
                     setNewMemberWeight("");
+                    setNewMemberHeight("");
+                    setNewMemberBirthYear("");
+                    setNewMemberClub("");
                     setShowAddMember(true);
                   }}
                   style={{ minHeight: '44px', background: '#059669', border: 'none', color: '#fff', borderRadius: '12px', padding: '8px 14px', fontSize: '13px', fontWeight: '800', cursor: 'pointer' }}
@@ -5876,12 +6116,19 @@ export default function Home() {
                 </button>
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                {members.map(m => {
+                {activeMembers.map(m => {
                   const isActive = m.id === activeMemberId;
+                  const isDefault = m.isDefault === true || (!activeMembers.some(x => x.isDefault === true) && activeMembers[0]?.id === m.id);
+                  const isLastActive = activeMembers.length <= 1;
+                  const extras = [
+                    m.heightCm ? `${m.heightCm} cm` : null,
+                    m.birthYear ? `${m.birthYear}` : null,
+                    m.club ? m.club : null
+                  ].filter(Boolean).join(' • ');
                   return (
                     <div
                       key={m.id}
-                      style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', background: isActive ? '#f0f9ff' : '#f8fafc', border: isActive ? '1.5px solid #0284c7' : '1px solid #e2e8f0', borderRadius: '12px', padding: '6px 10px' }}
+                      style={{ display: 'flex', flexDirection: 'column', gap: '8px', background: isActive ? '#f0f9ff' : '#f8fafc', border: isActive ? '1.5px solid #0284c7' : '1px solid #e2e8f0', borderRadius: '12px', padding: '10px 12px' }}
                     >
                       <button
                         type="button"
@@ -5890,26 +6137,106 @@ export default function Home() {
                           setSelectedSkiId(null);
                           setHistorySkiFilter("all");
                         }}
-                        style={{ flex: 1, minHeight: '44px', textAlign: 'left', background: 'transparent', border: 'none', padding: '4px 2px', cursor: 'pointer', fontSize: '14px', fontWeight: '800', color: isActive ? '#0369a1' : '#0f172a' }}
+                        style={{ width: '100%', minHeight: '44px', textAlign: 'left', background: 'transparent', border: 'none', padding: '2px 0', cursor: 'pointer', display: 'flex', flexDirection: 'column', gap: '2px' }}
                       >
-                        {isActive ? '✓ ' : ''}{m.name} • {m.weightKg} kg
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                          <span style={{ fontSize: '15px', fontWeight: '800', color: isActive ? '#0369a1' : '#0f172a' }}>
+                            {isActive ? '✓ ' : ''}{m.name} • {m.weightKg} kg
+                          </span>
+                          {isDefault && (
+                            <span style={{ fontSize: '10px', fontWeight: '800', background: '#dcfce7', color: '#166534', padding: '2px 7px', borderRadius: '999px' }}>
+                              Standard
+                            </span>
+                          )}
+                        </div>
+                        {extras && (
+                          <div style={{ fontSize: '12px', color: '#64748b' }}>{extras}</div>
+                        )}
                       </button>
-                      {isActive && (
+
+                      <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
                         <button
                           type="button"
                           onClick={() => {
-                            const nyVekt = prompt(`Juster vekt for ${m.name} (kg):`, m.weightKg);
-                            if (nyVekt) handleUpdateCurrentWeight(nyVekt);
+                            setEditMemberError("");
+                            setEditingMember({
+                              id: m.id,
+                              name: m.name || "",
+                              weightKg: m.weightKg !== null && m.weightKg !== undefined ? String(m.weightKg) : "",
+                              heightCm: m.heightCm !== null && m.heightCm !== undefined ? String(m.heightCm) : "",
+                              birthYear: m.birthYear !== null && m.birthYear !== undefined ? String(m.birthYear) : "",
+                              club: m.club || ""
+                            });
                           }}
-                          style={{ minHeight: '44px', background: '#ffffff', border: '1px solid #0284c7', color: '#0284c7', borderRadius: '10px', padding: '6px 12px', fontSize: '12px', fontWeight: '700', cursor: 'pointer', whiteSpace: 'nowrap' }}
+                          style={{ minHeight: '44px', background: '#ffffff', border: '1px solid #0284c7', color: '#0284c7', borderRadius: '10px', padding: '6px 12px', fontSize: '12px', fontWeight: '800', cursor: 'pointer', whiteSpace: 'nowrap' }}
                         >
-                          ✎ Vekt
+                          Rediger løper
                         </button>
-                      )}
+                        {!isDefault && (
+                          <button
+                            type="button"
+                            onClick={() => handleSetDefaultMember(m.id)}
+                            style={{ minHeight: '44px', background: '#ffffff', border: '1px solid #cbd5e1', color: '#334155', borderRadius: '10px', padding: '6px 12px', fontSize: '12px', fontWeight: '700', cursor: 'pointer', whiteSpace: 'nowrap' }}
+                          >
+                            Sett som standard
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={isLastActive}
+                          onClick={() => handleArchiveMember(m)}
+                          title={isLastActive ? 'Minst én aktiv løper må beholdes' : 'Arkiver løper'}
+                          style={{ minHeight: '44px', background: '#ffffff', border: '1px solid ' + (isLastActive ? '#e2e8f0' : '#fecaca'), color: isLastActive ? '#94a3b8' : '#b91c1c', borderRadius: '10px', padding: '6px 12px', fontSize: '12px', fontWeight: '700', cursor: isLastActive ? 'not-allowed' : 'pointer', whiteSpace: 'nowrap' }}
+                        >
+                          Arkiver
+                        </button>
+                      </div>
                     </div>
                   );
                 })}
               </div>
+
+              {archivedMembers.length > 0 && (
+                <div style={{ marginTop: '6px', paddingTop: '10px', borderTop: '1px solid #e2e8f0' }}>
+                  <button
+                    type="button"
+                    onClick={() => setShowArchivedMembers(v => !v)}
+                    style={{ minHeight: '44px', width: '100%', textAlign: 'left', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '10px', padding: '8px 12px', fontSize: '13px', fontWeight: '700', color: '#475569', cursor: 'pointer', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
+                  >
+                    <span>Arkiverte løpere ({archivedMembers.length})</span>
+                    <span>{showArchivedMembers ? '▲' : '▼'}</span>
+                  </button>
+                  {showArchivedMembers && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '8px' }}>
+                      {archivedMembers.map(m => {
+                        const skiCountForMember = skis.filter(s => s.memberId === m.id).length;
+                        return (
+                          <div
+                            key={m.id}
+                            style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', background: '#f8fafc', border: '1px dashed #cbd5e1', borderRadius: '12px', padding: '10px 12px' }}
+                          >
+                            <div>
+                              <div style={{ fontSize: '14px', fontWeight: '700', color: '#475569' }}>
+                                {m.name} • {m.weightKg} kg
+                              </div>
+                              <div style={{ fontSize: '11px', color: '#64748b' }}>
+                                Arkivert • {skiCountForMember} skipar bevart
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleRestoreMember(m.id)}
+                              style={{ minHeight: '44px', background: '#059669', color: '#fff', border: 'none', borderRadius: '10px', padding: '6px 14px', fontSize: '12px', fontWeight: '800', cursor: 'pointer', whiteSpace: 'nowrap' }}
+                            >
+                              Gjenopprett
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
             </section>
 
             <section style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '18px', padding: '16px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
