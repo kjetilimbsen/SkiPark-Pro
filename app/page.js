@@ -6,6 +6,13 @@ import PreppBod from '../components/PreppBod';
 import SkiCatalogPicker from '../components/SkiCatalogPicker';
 import AppNav, { resolveActiveTab } from '../components/AppNav';
 import {
+  usePWAState,
+  PWASplash,
+  PWAInstallTip,
+  PWAProfileInstallCard,
+  OfflineStatusBanner
+} from '../components/PWAControls';
+import {
   loadSkisCatalog,
   loadPreppCatalog,
   flattenPrepp,
@@ -1429,9 +1436,8 @@ export default function Home() {
   const [customClientSecret, setCustomClientSecret] = useState("");
   const [unassignedActivities, setUnassignedActivities] = useState([]);
 
-  // PWA install
-  const [deferredPrompt, setDeferredPrompt] = useState(null);
-  const [isInstalled, setIsInstalled] = useState(false);
+  // PWA install, offline-status & sikker SW-registrering
+  const pwa = usePWAState();
 
   // Hjelpe-modal
   const [showHelpModal, setShowHelpModal] = useState(false);
@@ -1822,13 +1828,6 @@ export default function Home() {
   };
 
   useEffect(() => {
-    const handleBeforeInstall = (e) => {
-      e.preventDefault();
-      setDeferredPrompt(e);
-    };
-    window.addEventListener('beforeinstallprompt', handleBeforeInstall);
-    if (window.matchMedia('(display-mode: standalone)').matches) setIsInstalled(true);
-
     const handleOAuthMessage = (event) => {
       if (event.data?.type === 'OAUTH_AUTH_SUCCESS' && event.data?.service === 'strava') {
         const token = event.data.token || event.data.accessToken;
@@ -1854,7 +1853,6 @@ export default function Home() {
     if (!supabase) {
       setLoading(false);
       return () => {
-        window.removeEventListener('beforeinstallprompt', handleBeforeInstall);
         window.removeEventListener('message', handleOAuthMessage);
       };
     }
@@ -1871,7 +1869,6 @@ export default function Home() {
     });
 
     return () => {
-      window.removeEventListener('beforeinstallprompt', handleBeforeInstall);
       window.removeEventListener('message', handleOAuthMessage);
       authListener.subscription.unsubscribe();
     };
@@ -3461,17 +3458,17 @@ export default function Home() {
   };
 
   if (loading) {
-    return (
-      <div style={{ minHeight: '100vh', background: '#f8fafc', color: '#334155', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'system-ui', fontSize: '18px', fontWeight: '600' }}>
-        Laster SkiPark Pro...
-      </div>
-    );
+    return <PWASplash />;
   }
 
   // Innloggingsskjerm
   if (!user) {
     return (
-      <div style={{ minHeight: '100vh', background: 'linear-gradient(180deg, #f0f7ff 0%, #ffffff 100%)', color: '#0f172a', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '24px', fontFamily: 'system-ui' }}>
+      <div style={{ minHeight: '100dvh', background: 'linear-gradient(180deg, #f0f7ff 0%, #ffffff 100%)', color: '#0f172a', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: 'max(24px, env(safe-area-inset-top)) 20px max(24px, env(safe-area-inset-bottom))', fontFamily: 'system-ui' }}>
+        <div style={{ maxWidth: '440px', width: '100%', marginBottom: '12px' }}>
+          <OfflineStatusBanner isOnline={pwa.isOnline} hasVerifiedLocalBackup={false} />
+          <PWAInstallTip pwa={pwa} />
+        </div>
         <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', padding: '40px 32px', borderRadius: '24px', maxWidth: '440px', width: '100%', textAlign: 'center', boxShadow: '0 20px 40px -15px rgba(2, 132, 199, 0.12)' }}>
           <div style={{ display: 'flex', justifyContent: 'center', marginBottom: '18px' }}>
             <RacingSkiLogo size={78} />
@@ -3724,6 +3721,16 @@ export default function Home() {
           placement="both"
           skiCount={memberSkis.length}
         />
+
+        <OfflineStatusBanner
+          isOnline={pwa.isOnline}
+          hasVerifiedLocalBackup={Boolean(
+            activeScopeRef.current &&
+            typeof window !== 'undefined' &&
+            localStorage.getItem(getScopedKey(activeScopeRef.current, 'skis')) !== null
+          )}
+        />
+        <PWAInstallTip pwa={pwa} />
 
         {/* KOMPAKT SYNKR.-STATUS, KONFLIKT & BEKREFTET ENGANGSIMPORT */}
         {(isCloudMode || syncStatus === "local") && (
@@ -5936,6 +5943,8 @@ export default function Home() {
                 Logg ut
               </button>
             </section>
+
+            <PWAProfileInstallCard pwa={pwa} />
           </div>
         )}
 
