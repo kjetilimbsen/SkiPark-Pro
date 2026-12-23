@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getSharedSki, saveSharedSki, setTransferStatus } from '../../../../lib/skiStorage.js';
+import { sanitizeSkiForShare } from '../../../../lib/catalog.js';
 
 export async function GET(req, { params }) {
   try {
@@ -12,7 +13,7 @@ export async function GET(req, { params }) {
       try {
         const decoded = JSON.parse(Buffer.from(encodedData, 'base64url').toString('utf-8'));
         if (decoded && decoded.id === id) {
-          saveSharedSki(decoded);
+          saveSharedSki(sanitizeSkiForShare(decoded));
         }
       } catch (e) {}
     }
@@ -22,11 +23,11 @@ export async function GET(req, { params }) {
       return NextResponse.json({ error: 'Fant ikke skiparet' }, { status: 404 });
     }
 
-    // Masker overføringskoden i offentlig GET slik at tilfeldige aldri kan se koden!
+    // Masker overføringskoden og fjern persondata i offentlig GET
     const publicSki = {
-      ...ski,
+      ...sanitizeSkiForShare(ski),
       transferActive: Boolean(ski.transferActive),
-      transferCode: undefined // HEMMELIG: vises kun til eier ved aktivering
+      transferCode: undefined
     };
 
     return NextResponse.json({
@@ -45,9 +46,8 @@ export async function POST(req, { params }) {
 
     const { ski, transferActive, transferCode } = body;
 
-    let saved = null;
     if (ski) {
-      saved = saveSharedSki({ ...ski, id });
+      saveSharedSki({ ...sanitizeSkiForShare(ski), id });
     }
 
     let transferResult = null;
@@ -59,7 +59,11 @@ export async function POST(req, { params }) {
 
     return NextResponse.json({
       success: true,
-      ski: currentSki,
+      ski: currentSki ? {
+        ...sanitizeSkiForShare(currentSki),
+        transferActive: Boolean(currentSki.transferActive),
+        transferCode: undefined
+      } : null,
       transferActive: transferResult ? transferResult.transferActive : Boolean(currentSki?.transferActive),
       transferCode: transferResult ? transferResult.transferCode : currentSki?.transferCode
     });

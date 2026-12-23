@@ -2,6 +2,24 @@
 
 import { useState, useEffect, useRef } from 'react';
 import { createClient } from '@supabase/supabase-js';
+import PreppBod from '../components/PreppBod';
+import SkiCatalogPicker from '../components/SkiCatalogPicker';
+import AppNav, { resolveActiveTab } from '../components/AppNav';
+import {
+  loadSkisCatalog,
+  loadPreppCatalog,
+  flattenPrepp,
+  searchSkisCatalog,
+  searchPreppCatalog,
+  CATEGORY_LABELS,
+  sanitizeSkiForShare,
+  buildSkiCardExport,
+  applySkiCardCopyImport,
+  mergeTechnicalHistory,
+  decodeBarcodeFromSource,
+  decodeBarcodeFromFile,
+  formatPreppTempBadge
+} from '../lib/catalog';
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
 const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
@@ -954,6 +972,259 @@ function getPossessiveTitle(member, user) {
   return `${name}s skipark`;
 }
 
+const CONDITION_GROUPS = [
+  {
+    key: "temp",
+    label: "Temperatur",
+    options: [
+      { id: "veldig_kald", label: "Under -10°C" },
+      { id: "kald", label: "-10 til -4°C" },
+      { id: "mild", label: "-4 til -1°C" },
+      { id: "null", label: "Rundt 0°C" },
+      { id: "pluss", label: "Plussgrader" }
+    ]
+  },
+  {
+    key: "snow",
+    label: "Snøtype",
+    options: [
+      { id: "nysno", label: "Nysnø" },
+      { id: "finkornet", label: "Finkornet / tørr" },
+      { id: "omdannet", label: "Omdannet / kornet" },
+      { id: "kunstsno", label: "Kunstsnø" },
+      { id: "vat", label: "Våt / slaps" },
+      { id: "is", label: "Is / skare" }
+    ]
+  },
+  {
+    key: "humidity",
+    label: "Fuktighet",
+    options: [
+      { id: "torr", label: "Tørr (<65%)" },
+      { id: "normal", label: "Normal (65–85%)" },
+      { id: "fuktig", label: "Fuktig (>85%)" }
+    ]
+  },
+  {
+    key: "track",
+    label: "Spor",
+    options: [
+      { id: "hardt", label: "Hardt / fast" },
+      { id: "los", label: "Løst / mykt" },
+      { id: "trikkeskinner", label: "Faste trikkeskinner" },
+      { id: "oppkjort", label: "Oppkjørt / sukkersnø" }
+    ]
+  }
+];
+
+function normalizeConditionMap(raw) {
+  return {
+    temp: Array.isArray(raw?.temp) ? raw.temp : [],
+    snow: Array.isArray(raw?.snow) ? raw.snow : [],
+    humidity: Array.isArray(raw?.humidity) ? raw.humidity : [],
+    track: Array.isArray(raw?.track) ? raw.track : []
+  };
+}
+
+function createEmptyNewSkiData() {
+  return {
+    skiNumber: "",
+    brand: "",
+    model: "",
+    type: "Klassisk",
+    tag: "",
+    camberType: "",
+    lengthCm: "",
+    weightKgMin: "",
+    weightKgMax: "",
+    tempOptimalMin: "",
+    tempOptimalMax: "",
+    grind: "",
+    hbw: "",
+    fbw: "",
+    pocketFrontCm: "",
+    pocketRearCm: "",
+    goodOn: normalizeConditionMap(null),
+    badOn: normalizeConditionMap(null),
+    notes: ""
+  };
+}
+
+function parseOptionalNumber(val) {
+  if (val === null || val === undefined) return null;
+  const s = String(val).trim().replace(",", ".");
+  if (!s) return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : NaN;
+}
+
+function normalizeHashToken(val) {
+  const s = String(val || "").trim();
+  if (!s) return "";
+  return s.startsWith("#") ? s : `#${s}`;
+}
+
+function getTempBucket(temp) {
+  if (typeof temp !== "number" || !Number.isFinite(temp)) return null;
+  if (temp < -10) return "veldig_kald";
+  if (temp < -4) return "kald";
+  if (temp < -1) return "mild";
+  if (temp <= 1) return "null";
+  return "pluss";
+}
+
+function getHumidityBucket(humidity) {
+  if (typeof humidity !== "number" || !Number.isFinite(humidity)) return null;
+  if (humidity < 65) return "torr";
+  if (humidity <= 85) return "normal";
+  return "fuktig";
+}
+
+function getConditionLabel(groupKey, id) {
+  const group = CONDITION_GROUPS.find(g => g.key === groupKey);
+  const opt = group?.options.find(o => o.id === id);
+  return opt?.label || id;
+}
+
+function getStorageScope(account) {
+  if (!account || !account.id) return null;
+  if (account.id === "demo-user") return "demo";
+  return `user_${String(account.id).replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+}
+
+function getScopedKey(scope, name) {
+  return `skipark_scope_${scope}_${name}`;
+}
+
+function getSpotKey(spot) {
+  if (!spot) return "";
+  return `${Number(spot.lat).toFixed(4)},${Number(spot.lon).toFixed(4)}`;
+}
+
+function getNextSkiNumber(existingSkisForMember) {
+  let maxNum = 0;
+  existingSkisForMember.forEach(s => {
+    const m = String(s.skiNumber || "").match(/(\d+)/);
+    if (m) {
+      const n = parseInt(m[1], 10);
+      if (n > maxNum) maxNum = n;
+    }
+  });
+  const next = maxNum + 1;
+  return `#${String(next).padStart(2, "0")}`;
+}
+
+function validateSkiInput(input, allSkis, memberId, excludeId = null) {
+  if (!String(input.brand || "").trim()) return "Merke må fylles ut.";
+  if (!String(input.model || "").trim()) return "Modell må fylles ut.";
+
+  const minW = parseOptionalNumber(input.weightKgMin);
+  const maxW = parseOptionalNumber(input.weightKgMax);
+  if (Number.isNaN(minW) || Number.isNaN(maxW)) return "Vekt må være gyldige tall.";
+  if (minW !== null && maxW !== null && minW > maxW) return "Min vekt kan ikke være høyere enn maks vekt.";
+
+  const minT = parseOptionalNumber(input.tempOptimalMin);
+  const maxT = parseOptionalNumber(input.tempOptimalMax);
+  if (Number.isNaN(minT) || Number.isNaN(maxT)) return "Temperatur må være gyldige tall.";
+  if (minT !== null && maxT !== null && minT > maxT) return "Min temperatur kan ikke være høyere enn maks temperatur.";
+
+  const len = parseOptionalNumber(input.lengthCm);
+  if (Number.isNaN(len)) return "Lengde må være et gyldig tall.";
+  const hbw = parseOptionalNumber(input.hbw);
+  const fbw = parseOptionalNumber(input.fbw);
+  if (Number.isNaN(hbw) || Number.isNaN(fbw)) return "HBW/FBW må være gyldige tall.";
+  const pFront = parseOptionalNumber(input.pocketFrontCm);
+  const pRear = parseOptionalNumber(input.pocketRearCm);
+  if (Number.isNaN(pFront) || Number.isNaN(pRear)) return "Smørelomme må være gyldige tall.";
+
+  const sameMemberSkis = allSkis.filter(s => s.id !== excludeId && (s.memberId === memberId));
+  const rawNum = normalizeHashToken(input.skiNumber);
+  if (rawNum) {
+    const dupNum = sameMemberSkis.find(s => normalizeHashToken(s.skiNumber).toLowerCase() === rawNum.toLowerCase());
+    if (dupNum) return `Parnummer ${rawNum} er allerede i bruk for denne løperen (${dupNum.brand} ${dupNum.model}).`;
+  }
+
+  const rawTag = normalizeHashToken(input.tag);
+  if (rawTag) {
+    const dupTag = sameMemberSkis.find(s => normalizeHashToken(s.tag).toLowerCase() === rawTag.toLowerCase());
+    if (dupTag) return `Strava-tag ${rawTag} er allerede i bruk for denne løperen (${dupTag.brand} ${dupTag.model}).`;
+  }
+
+  return null;
+}
+
+function hasMeasuredData(ski) {
+  return ski.hbw !== null && ski.hbw !== undefined && ski.hbw !== "" ||
+    ski.fbw !== null && ski.fbw !== undefined && ski.fbw !== "" ||
+    ski.pocketFrontCm !== null && ski.pocketFrontCm !== undefined && ski.pocketFrontCm !== "" ||
+    ski.pocketRearCm !== null && ski.pocketRearCm !== undefined && ski.pocketRearCm !== "";
+}
+
+function formatRange(min, max, unit) {
+  const hasMin = min !== null && min !== undefined && min !== "";
+  const hasMax = max !== null && max !== undefined && max !== "";
+  if (hasMin && hasMax) return `${min}–${max} ${unit}`;
+  if (hasMin) return `fra ${min} ${unit}`;
+  if (hasMax) return `opptil ${max} ${unit}`;
+  return "Ikke oppgitt";
+}
+
+function ConditionChipEditor({ title, accentColor, bgActive, borderActive, textActive, value, oppositeValue, onChange }) {
+  const current = normalizeConditionMap(value);
+  const opposite = normalizeConditionMap(oppositeValue);
+
+  const toggle = (groupKey, optId) => {
+    const exists = current[groupKey].includes(optId);
+    const nextGroup = exists
+      ? current[groupKey].filter(id => id !== optId)
+      : [...current[groupKey], optId];
+    const nextOppGroup = exists ? opposite[groupKey] : opposite[groupKey].filter(id => id !== optId);
+    onChange(
+      { ...current, [groupKey]: nextGroup },
+      { ...opposite, [groupKey]: nextOppGroup }
+    );
+  };
+
+  return (
+    <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '12px', padding: '12px' }}>
+      <div style={{ fontSize: '12px', fontWeight: '800', color: accentColor, marginBottom: '8px' }}>
+        {title}
+      </div>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+        {CONDITION_GROUPS.map(group => (
+          <div key={group.key}>
+            <div style={{ fontSize: '11px', fontWeight: '700', color: '#64748b', marginBottom: '4px' }}>{group.label}</div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+              {group.options.map(opt => {
+                const active = current[group.key].includes(opt.id);
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => toggle(group.key, opt.id)}
+                    style={{
+                      background: active ? bgActive : '#ffffff',
+                      color: active ? textActive : '#334155',
+                      border: `1px solid ${active ? borderActive : '#cbd5e1'}`,
+                      borderRadius: '8px',
+                      padding: '5px 9px',
+                      fontSize: '11px',
+                      fontWeight: active ? '800' : '600',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    {active ? '✓ ' : ''}{opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function getWaxAdvice(temp, humidity, skiType) {
   if (temp === null || temp === undefined) return { kick: "Venter på temperatur fra Yr...", glide: "Allround-glider (Swix PS7)" };
   if (skiType === "Felleski") {
@@ -1156,6 +1427,7 @@ export default function Home() {
   const [passportTransferLoading, setPassportTransferLoading] = useState(false);
   const [passportCopiedLink, setPassportCopiedLink] = useState(false);
   const [passportCopiedPin, setPassportCopiedPin] = useState(false);
+  const [passportCopiedJson, setPassportCopiedJson] = useState(false);
 
   // Redigering av eksisterende ski
   const [editingSki, setEditingSki] = useState(null);
@@ -1165,20 +1437,25 @@ export default function Home() {
   const receiptFileInputRef = useRef(null);
 
   // Medlemmer
-  const [members, setMembers] = useState(INITIAL_MEMBERS);
-  const [activeMemberId, setActiveMemberId] = useState("m-1");
+  const [members, setMembers] = useState([]);
+  const [activeMemberId, setActiveMemberId] = useState("");
   const [showAddMember, setShowAddMember] = useState(false);
   const [newMemberName, setNewMemberName] = useState("");
   const [newMemberWeight, setNewMemberWeight] = useState("");
+  const [addMemberError, setAddMemberError] = useState("");
 
   // Skipark
-  const [skis, setSkis] = useState(INITIAL_SKIS);
-  const [view, setView] = useState("park");
-  const [selectedSkiId, setSelectedSkiId] = useState("ski-2");
+  const [skis, setSkis] = useState([]);
+  const [view, setView] = useState("recommender");
+  const [prevTabForPrepp, setPrevTabForPrepp] = useState("recommender");
+  const [historySkiFilter, setHistorySkiFilter] = useState("all");
+  const [selectedSkiId, setSelectedSkiId] = useState(null);
   const [filter, setFilter] = useState("Alle");
   const [searchQuery, setSearchQuery] = useState("");
   const [sortBy, setSortBy] = useState("number");
   const [recommenderStyle, setRecommenderStyle] = useState("Alle");
+  const [todaySnowType, setTodaySnowType] = useState("");
+  const [todayTrack, setTodayTrack] = useState("");
 
   // Yr Steder
   const [spots, setSpots] = useState(DEFAULT_SPOTS);
@@ -1190,35 +1467,49 @@ export default function Home() {
   const [isLocatingGps, setIsLocatingGps] = useState(false);
   const [weatherData, setWeatherData] = useState(null);
   const [weatherLoading, setWeatherLoading] = useState(false);
+  const [weatherReady, setWeatherReady] = useState(false);
+  const [weatherSpotKey, setWeatherSpotKey] = useState("");
+  const weatherReqIdRef = useRef(0);
+  const activeScopeRef = useRef(null);
 
-  // Registrering av ny ski
-  const [newSkiData, setNewSkiData] = useState({
-    skiNumber: "",
-    brand: "Madshus",
-    model: "Redline 3.0 Classic",
-    type: "Klassisk",
-    tag: "#madshus",
-    camberType: "Cold",
-    lengthCm: 195,
-    weightKgMin: 53,
-    weightKgMax: 57,
-    tempOptimalMin: -16,
-    tempOptimalMax: -2,
-    grind: "M61",
-    hbw: "0.79",
-    fbw: "0.02",
-    pocketFrontCm: "29",
-    pocketRearCm: "26",
-    notes: ""
-  });
+  // Registrering av ny ski (tomme målefelt som standard)
+  const [newSkiData, setNewSkiData] = useState(() => createEmptyNewSkiData());
+  const [registerMode, setRegisterMode] = useState("search");
+  const [registerError, setRegisterError] = useState("");
+  const [savedSkiConfirmation, setSavedSkiConfirmation] = useState(null);
+  const [editError, setEditError] = useState("");
 
   // Skanning & OCR
   const [isScanningCamera, setIsScanningCamera] = useState(false);
   const [cameraTarget, setCameraTarget] = useState("new");
   const [scanStatus, setScanStatus] = useState("");
+  const [scanError, setScanError] = useState("");
+  const [manualBarcodeInput, setManualBarcodeInput] = useState("");
+  const [scanLookupCode, setScanLookupCode] = useState("");
+  const [scanMatches, setScanMatches] = useState({ skis: [], prepp: [] });
   const [isOcrProcessing, setIsOcrProcessing] = useState(false);
   const [ocrStatus, setOcrStatus] = useState("");
   const videoRef = useRef(null);
+
+  // Kataloger (lastes ved behov fra /skis.json og /prepp.json)
+  const [skisCatalog, setSkisCatalog] = useState([]);
+  const [skisCatalogLoading, setSkisCatalogLoading] = useState(false);
+  const [skisCatalogError, setSkisCatalogError] = useState("");
+  const [preppItems, setPreppItems] = useState([]);
+  const [preppCatalogLoading, setPreppCatalogLoading] = useState(false);
+  const [preppCatalogError, setPreppCatalogError] = useState("");
+  const [preppInventory, setPreppInventory] = useState({});
+  const [preppInitialQuery, setPreppInitialQuery] = useState("");
+
+  // Detaljvisning: slip & strukturert logg
+  const [logEntryType, setLogEntryType] = useState("Glider / Feste");
+  const [logEntryText, setLogEntryText] = useState("");
+  const [logAirTemp, setLogAirTemp] = useState("");
+  const [logSnowTemp, setLogSnowTemp] = useState("");
+  const [logPreppSearch, setLogPreppSearch] = useState("");
+  const [grindDateInput, setGrindDateInput] = useState(() => new Date().toISOString().split("T")[0]);
+  const [grindCodeInput, setGrindCodeInput] = useState("");
+  const [grindNoteInput, setGrindNoteInput] = useState("");
 
   // Forvalgsdatabase (Preset filter & søk)
   const [presetBrandFilter, setPresetBrandFilter] = useState("Alle");
@@ -1228,8 +1519,9 @@ export default function Home() {
   const skiselectorFileInputRef = useRef(null);
   const qrFileInputRef = useRef(null);
   const detailSkiselectorFileInputRef = useRef(null);
+  const registerBrandInputRef = useRef(null);
 
-  const currentMember = members.find(m => m.id === activeMemberId) || members[0] || { name: "Meg", weightKg: 86 };
+  const currentMember = members.find(m => m.id === activeMemberId) || members[0] || { id: "", name: "Meg", weightKg: 75 };
 
   useEffect(() => {
     const handleBeforeInstall = (e) => {
@@ -1239,46 +1531,19 @@ export default function Home() {
     window.addEventListener('beforeinstallprompt', handleBeforeInstall);
     if (window.matchMedia('(display-mode: standalone)').matches) setIsInstalled(true);
 
-    const savedMembers = localStorage.getItem("skipark_family_members");
-    if (savedMembers) try { setMembers(JSON.parse(savedMembers)); } catch (e) {}
-
-    const savedSpots = localStorage.getItem("skipark_custom_spots");
-    if (savedSpots) try { setSpots(JSON.parse(savedSpots)); } catch (e) {}
-
-    const savedSelectedSpot = localStorage.getItem("skipark_selected_spot");
-    if (savedSelectedSpot) try { setSelectedSpot(JSON.parse(savedSelectedSpot)); } catch (e) {}
-
-    const savedSkis = localStorage.getItem("skipark_skis_data");
-    if (savedSkis) try { setSkis(JSON.parse(savedSkis)); } catch (e) {}
-
-    const savedStrava = localStorage.getItem("skipark_strava_connected");
-    if (savedStrava === "true") setStravaConnected(true);
-
-    const savedStravaToken = localStorage.getItem("skipark_strava_token");
-    if (savedStravaToken) setStravaToken(savedStravaToken);
-
-    const savedStravaAthlete = localStorage.getItem("skipark_strava_athlete");
-    if (savedStravaAthlete) try { setStravaAthlete(JSON.parse(savedStravaAthlete)); } catch (e) {}
-
-    const savedCId = localStorage.getItem("skipark_strava_client_id");
-    if (savedCId) setCustomClientId(savedCId);
-
-    const savedCSecret = localStorage.getItem("skipark_strava_client_secret");
-    if (savedCSecret) setCustomClientSecret(savedCSecret);
-
-
     const handleOAuthMessage = (event) => {
       if (event.data?.type === 'OAUTH_AUTH_SUCCESS' && event.data?.service === 'strava') {
         const token = event.data.token || event.data.accessToken;
         const athlete = event.data.athlete;
+        const scope = activeScopeRef.current;
         if (token) {
-          localStorage.setItem("skipark_strava_token", token);
+          if (scope) localStorage.setItem(getScopedKey(scope, "strava_token"), token);
           setStravaToken(token);
           setStravaConnected(true);
-          localStorage.setItem("skipark_strava_connected", "true");
+          if (scope) localStorage.setItem(getScopedKey(scope, "strava_connected"), "true");
         }
         if (athlete) {
-          localStorage.setItem("skipark_strava_athlete", JSON.stringify(athlete));
+          if (scope) localStorage.setItem(getScopedKey(scope, "strava_athlete"), JSON.stringify(athlete));
           setStravaAthlete(athlete);
         }
         alert(`✓ Ekte Strava tilkoblet for ${athlete?.firstname || 'deg'} ${athlete?.lastname || ''}!\nDu kan nå hente dine faktiske skiøkter med kilometerføring.`);
@@ -1314,12 +1579,210 @@ export default function Home() {
     };
   }, []);
 
-  const fetchYrWeather = async (lat, lon) => {
+  // Isolert lasting per demo/bruker ved innlogging og kontobytte (ingen auto-import av gamle globale nøkler)
+  useEffect(() => {
+    const scope = getStorageScope(user);
+    activeScopeRef.current = scope;
+
+    // Nullstill midlertidige UI-tilstander ved kontobytte
+    setEditingSki(null);
+    setEditError("");
+    setPassportModalSki(null);
+    setShowAddMember(false);
+    setNewMemberName("");
+    setNewMemberWeight("");
+    setAddMemberError("");
+    setShowStravaModal(false);
+    setShowStravaConfigModal(false);
+    setShowImportPassportModal(false);
+    setUnassignedActivities([]);
+    setNewSkiData(createEmptyNewSkiData());
+    setRegisterError("");
+    setSavedSkiConfirmation(null);
+    setTodaySnowType("");
+    setTodayTrack("");
+    setFilter("Alle");
+    setSearchQuery("");
+    setHistorySkiFilter("all");
+    setView("recommender");
+
+    if (!scope) {
+      if (typeof window !== 'undefined') {
+        localStorage.removeItem("skipark_current_scope");
+      }
+      setMembers([]);
+      setActiveMemberId("");
+      setSkis([]);
+      setSelectedSkiId(null);
+      setSpots(DEFAULT_SPOTS);
+      setSelectedSpot(DEFAULT_SPOTS[0]);
+      setStravaConnected(false);
+      setStravaToken(null);
+      setStravaAthlete(null);
+      setCustomClientId("");
+      setCustomClientSecret("");
+      setPreppInventory({});
+      setPreppInitialQuery("");
+      return;
+    }
+
+    if (typeof window !== 'undefined') {
+      localStorage.setItem("skipark_current_scope", scope);
+    }
+
+    const isDemo = scope === "demo";
+
+    // Medlemmer
+    let loadedMembers = [];
+    const savedMembers = localStorage.getItem(getScopedKey(scope, "members"));
+    if (savedMembers) {
+      try {
+        const parsed = JSON.parse(savedMembers);
+        if (Array.isArray(parsed)) loadedMembers = parsed;
+      } catch (e) {}
+    }
+    if (loadedMembers.length === 0) {
+      if (isDemo) {
+        loadedMembers = INITIAL_MEMBERS;
+      } else {
+        const displayName = user?.user_metadata?.full_name?.split(" ")[0] || user?.email?.split("@")[0] || "Meg";
+        loadedMembers = [{ id: `m-${scope}`, name: displayName, weightKg: 75 }];
+        localStorage.setItem(getScopedKey(scope, "members"), JSON.stringify(loadedMembers));
+      }
+    }
+    setMembers(loadedMembers);
+
+    const savedActiveMember = localStorage.getItem(getScopedKey(scope, "active_member"));
+    const validActiveMember = loadedMembers.find(m => m.id === savedActiveMember)?.id || loadedMembers[0]?.id || "";
+    setActiveMemberId(validActiveMember);
+
+    // Ski
+    let loadedSkis = [];
+    const savedSkis = localStorage.getItem(getScopedKey(scope, "skis"));
+    if (savedSkis) {
+      try {
+        const parsed = JSON.parse(savedSkis);
+        if (Array.isArray(parsed)) loadedSkis = parsed;
+      } catch (e) {}
+    } else if (isDemo) {
+      loadedSkis = INITIAL_SKIS;
+    }
+    setSkis(loadedSkis);
+    const firstForMember = loadedSkis.find(s => s.memberId === validActiveMember) || null;
+    setSelectedSkiId(firstForMember?.id || null);
+
+    // Steder
+    let loadedSpots = DEFAULT_SPOTS;
+    const savedSpots = localStorage.getItem(getScopedKey(scope, "spots"));
+    if (savedSpots) {
+      try {
+        const parsed = JSON.parse(savedSpots);
+        if (Array.isArray(parsed) && parsed.length > 0) loadedSpots = parsed;
+      } catch (e) {}
+    }
+    setSpots(loadedSpots);
+
+    let loadedSelectedSpot = loadedSpots[0];
+    const savedSelectedSpot = localStorage.getItem(getScopedKey(scope, "selected_spot"));
+    if (savedSelectedSpot) {
+      try {
+        const parsed = JSON.parse(savedSelectedSpot);
+        if (parsed && typeof parsed.lat === "number" && typeof parsed.lon === "number") {
+          loadedSelectedSpot = parsed;
+        }
+      } catch (e) {}
+    }
+    setSelectedSpot(loadedSelectedSpot);
+
+    // Strava isolert per bruker/demo
+    const savedStrava = localStorage.getItem(getScopedKey(scope, "strava_connected"));
+    const savedStravaToken = localStorage.getItem(getScopedKey(scope, "strava_token"));
+    const savedStravaAthlete = localStorage.getItem(getScopedKey(scope, "strava_athlete"));
+    const savedCId = localStorage.getItem(getScopedKey(scope, "strava_client_id"));
+    const savedCSecret = localStorage.getItem(getScopedKey(scope, "strava_client_secret"));
+
+    setStravaConnected(savedStrava === "true" && Boolean(savedStravaToken));
+    setStravaToken(savedStravaToken || null);
+    let parsedAthlete = null;
+    if (savedStravaAthlete) {
+      try { parsedAthlete = JSON.parse(savedStravaAthlete); } catch (e) {}
+    }
+    setStravaAthlete(parsedAthlete);
+    setCustomClientId(savedCId || "");
+    setCustomClientSecret(savedCSecret || "");
+
+    // Privat smørebod-beholdning isolert per konto
+    let loadedInv = {};
+    const savedInv = localStorage.getItem(getScopedKey(scope, "prepp_inventory"));
+    if (savedInv) {
+      try {
+        const parsed = JSON.parse(savedInv);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) loadedInv = parsed;
+      } catch (e) {}
+    }
+    setPreppInventory(loadedInv);
+  }, [user?.id]);
+
+  const ensureSkisCatalogLoaded = async () => {
+    if (skisCatalog.length > 0) return skisCatalog;
+    setSkisCatalogLoading(true);
+    setSkisCatalogError("");
+    try {
+      const data = await loadSkisCatalog();
+      setSkisCatalog(data);
+      return data;
+    } catch (err) {
+      setSkisCatalogError(err?.message || "Kunne ikke laste skikatalog");
+      return [];
+    } finally {
+      setSkisCatalogLoading(false);
+    }
+  };
+
+  const ensurePreppCatalogLoaded = async () => {
+    if (preppItems.length > 0) return preppItems;
+    setPreppCatalogLoading(true);
+    setPreppCatalogError("");
+    try {
+      const data = await loadPreppCatalog();
+      const flat = flattenPrepp(data);
+      setPreppItems(flat);
+      return flat;
+    } catch (err) {
+      setPreppCatalogError(err?.message || "Kunne ikke laste preppdatabase");
+      return [];
+    } finally {
+      setPreppCatalogLoading(false);
+    }
+  };
+
+  const handleUpdatePreppInventory = (itemId, entry) => {
+    const updated = { ...preppInventory, [itemId]: entry };
+    setPreppInventory(updated);
+    const scope = activeScopeRef.current;
+    if (scope) {
+      localStorage.setItem(getScopedKey(scope, "prepp_inventory"), JSON.stringify(updated));
+    }
+  };
+
+  useEffect(() => {
+    if (view === "manual") ensureSkisCatalogLoaded();
+    if (view === "prepp" || view === "detail" || view === "history") ensurePreppCatalogLoaded();
+  }, [view]);
+
+  const fetchYrWeather = async (spot) => {
+    if (!spot) return;
+    const key = getSpotKey(spot);
+    const reqId = ++weatherReqIdRef.current;
+    setWeatherReady(false);
+    setWeatherSpotKey(key);
+    setWeatherData(null);
     setWeatherLoading(true);
     try {
-      const res = await fetch(`/api/weather?lat=${lat}&lon=${lon}`);
+      const res = await fetch(`/api/weather?lat=${spot.lat}&lon=${spot.lon}`);
       if (!res.ok) throw new Error();
       const data = await res.json();
+      if (reqId !== weatherReqIdRef.current) return;
       setWeatherData({
         temp: data.temp,
         humidity: data.humidity,
@@ -1329,42 +1792,55 @@ export default function Home() {
         conditionIcon: data.conditionIcon,
         isFallback: data.isFallback
       });
+      setWeatherReady(true);
     } catch (err) {
-      setWeatherData({
-        temp: -3.5,
-        humidity: 82,
-        windSpeed: 2.4,
-        precipitation: 0.0,
-        conditionText: "Vintervær",
-        conditionIcon: "❄️"
-      });
+      if (reqId !== weatherReqIdRef.current) return;
+      setWeatherData(null);
+      setWeatherReady(false);
     } finally {
-      setWeatherLoading(false);
+      if (reqId === weatherReqIdRef.current) {
+        setWeatherLoading(false);
+      }
     }
   };
 
   useEffect(() => {
-    fetchYrWeather(selectedSpot.lat, selectedSpot.lon);
-  }, [selectedSpot]);
+    if (!selectedSpot) return;
+    fetchYrWeather(selectedSpot);
+  }, [selectedSpot?.lat, selectedSpot?.lon]);
 
   const persistMembers = (updated) => {
     setMembers(updated);
-    localStorage.setItem("skipark_family_members", JSON.stringify(updated));
+    const scope = activeScopeRef.current;
+    if (scope) localStorage.setItem(getScopedKey(scope, "members"), JSON.stringify(updated));
+  };
+
+  const persistActiveMember = (memberId) => {
+    setActiveMemberId(memberId);
+    const scope = activeScopeRef.current;
+    if (scope) localStorage.setItem(getScopedKey(scope, "active_member"), memberId);
   };
 
   const persistSkis = (updatedSkis) => {
     setSkis(updatedSkis);
-    localStorage.setItem("skipark_skis_data", JSON.stringify(updatedSkis));
+    const scope = activeScopeRef.current;
+    if (scope) localStorage.setItem(getScopedKey(scope, "skis"), JSON.stringify(updatedSkis));
   };
 
   const persistSpots = (updatedSpots) => {
     setSpots(updatedSpots);
-    localStorage.setItem("skipark_custom_spots", JSON.stringify(updatedSpots));
+    const scope = activeScopeRef.current;
+    if (scope) localStorage.setItem(getScopedKey(scope, "spots"), JSON.stringify(updatedSpots));
   };
 
   const handleSelectSpot = (spot, alsoSaveToFavorites = false) => {
+    setWeatherReady(false);
+    setWeatherData(null);
+    setWeatherLoading(true);
+    setWeatherSpotKey(getSpotKey(spot));
     setSelectedSpot(spot);
-    localStorage.setItem("skipark_selected_spot", JSON.stringify(spot));
+    const scope = activeScopeRef.current;
+    if (scope) localStorage.setItem(getScopedKey(scope, "selected_spot"), JSON.stringify(spot));
 
     if (alsoSaveToFavorites) {
       const exists = spots.some(s => 
@@ -1462,22 +1938,36 @@ export default function Home() {
     const updated = spots.filter(s => s.name !== spotToDelete.name);
     persistSpots(updated);
     if (selectedSpot.name === spotToDelete.name) {
-      setSelectedSpot(updated[0]);
-      localStorage.setItem("skipark_selected_spot", JSON.stringify(updated[0]));
+      handleSelectSpot(updated[0], false);
     }
   };
 
   const handleAddMember = (name, weight) => {
-    const newM = { id: "m-" + Date.now(), name, weightKg: parseFloat(weight) || 75 };
+    const cleanName = String(name || "").trim();
+    const parsedWeight = parseOptionalNumber(weight);
+    if (!cleanName) {
+      setAddMemberError("Skriv inn navn på løper.");
+      return false;
+    }
+    if (parsedWeight === null || Number.isNaN(parsedWeight) || parsedWeight <= 0) {
+      setAddMemberError("Oppgi en gyldig vekt i kg (over 0).");
+      return false;
+    }
+    const newM = { id: "m-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6), name: cleanName, weightKg: parsedWeight };
     const updated = [...members, newM];
     persistMembers(updated);
-    setActiveMemberId(newM.id);
+    persistActiveMember(newM.id);
+    setSelectedSkiId(null);
+    setNewMemberName("");
+    setNewMemberWeight("");
+    setAddMemberError("");
     setShowAddMember(false);
+    return true;
   };
 
   const handleUpdateCurrentWeight = (newWeight) => {
-    const val = parseFloat(newWeight);
-    if (!val) return;
+    const val = parseOptionalNumber(newWeight);
+    if (val === null || Number.isNaN(val) || val <= 0) return;
     const updated = members.map(m => m.id === activeMemberId ? { ...m, weightKg: val } : m);
     persistMembers(updated);
   };
@@ -1489,8 +1979,7 @@ export default function Home() {
     const newSpot = { name, lat: latN, lon: lonN };
     const updated = [newSpot, ...spots];
     persistSpots(updated);
-    setSelectedSpot(newSpot);
-    setShowSpotModal(false);
+    handleSelectSpot(newSpot, false);
   };
 
   const handleGoogleLogin = async () => {
@@ -1507,7 +1996,8 @@ export default function Home() {
   const handleEmailAuth = async (e) => {
     e.preventDefault();
     if (!supabase) {
-      setUser({ id: "user-" + Date.now(), email: email || "deg@skipark.pro", user_metadata: { full_name: (email || "").split('@')[0] || "Skiløper" } });
+      const normalizedEmail = (email || "deg@skipark.pro").trim().toLowerCase();
+      setUser({ id: "local-" + normalizedEmail, email: normalizedEmail, user_metadata: { full_name: normalizedEmail.split('@')[0] || "Skiløper" } });
       return;
     }
     setAuthLoading(true);
@@ -1539,100 +2029,169 @@ export default function Home() {
     setUser(null);
   };
 
-  const handleAddSki = (skiToSave) => {
+  const handleAddSki = (skiToSave, options = {}) => {
     const updated = [skiToSave, ...skis];
     persistSkis(updated);
     setSelectedSkiId(skiToSave.id);
-    setView("detail");
+    if (options.stayOnRegister) {
+      setNewSkiData(createEmptyNewSkiData());
+      setRegisterError("");
+      setSavedSkiConfirmation({
+        id: skiToSave.id,
+        skiNumber: skiToSave.skiNumber,
+        brand: skiToSave.brand,
+        model: skiToSave.model
+      });
+      setView("manual");
+    } else {
+      setView("detail");
+    }
   };
 
   const handleDeleteSki = (id, skiName) => {
     if (window.confirm(`Vil du fjerne "${skiName || 'dette paret'}" fra skiparken?`)) {
       const updated = skis.filter(s => s.id !== id);
       persistSkis(updated);
-      setSelectedSkiId(updated[0]?.id || null);
+      const nextForMember = updated.find(s => s.memberId === activeMemberId) || null;
+      setSelectedSkiId(nextForMember?.id || null);
       setView("park");
     }
   };
 
+  // Forvalg fyller kun identitet (merke/modell/stilart/kammernavn). Aldri antatte målinger som om de var målt!
   const handleApplyPreset = (p) => {
+    setSavedSkiConfirmation(null);
+    setRegisterError("");
     setNewSkiData(prev => ({
       ...prev,
       brand: p.brand,
       model: p.model,
       type: p.type,
-      grind: p.grind || "Standard",
-      lengthCm: p.lengthCm,
-      camberType: p.camber || "Universal",
-      hbw: p.hbw !== undefined && p.hbw !== null ? String(p.hbw) : prev.hbw,
-      fbw: p.fbw !== undefined && p.fbw !== null ? String(p.fbw) : prev.fbw,
-      weightKgMin: p.minW,
-      weightKgMax: p.maxW,
-      pocketFrontCm: p.pocketFrontCm ? String(p.pocketFrontCm) : (p.type === "Skate" ? "" : "35"),
-      pocketRearCm: p.pocketRearCm ? String(p.pocketRearCm) : (p.type === "Skate" ? "" : "15"),
-      tag: p.tag || `#${p.brand.toLowerCase()}`,
-      tempOptimalMin: p.tempMin ?? -10,
-      tempOptimalMax: p.tempMax ?? 0,
-      notes: p.notes || `${p.brand} ${p.model}`
+      camberType: p.camber || "",
+      lengthCm: "",
+      weightKgMin: "",
+      weightKgMax: "",
+      tempOptimalMin: "",
+      tempOptimalMax: "",
+      grind: "",
+      hbw: "",
+      fbw: "",
+      pocketFrontCm: "",
+      pocketRearCm: ""
     }));
+    setRegisterMode("manual");
+  };
+
+  const handleConfirmCatalogVariant = (ski, variant) => {
+    setSavedSkiConfirmation(null);
+    setRegisterError("");
+    setNewSkiData(prev => ({
+      ...prev,
+      brand: ski.brand || "",
+      model: ski.model || "",
+      type: variant?.style || ski.style || prev.type || "Klassisk",
+      lengthCm: variant?.lengthCm !== null && variant?.lengthCm !== undefined ? String(variant.lengthCm) : "",
+      camberType: "",
+      weightKgMin: "",
+      weightKgMax: "",
+      tempOptimalMin: "",
+      tempOptimalMax: "",
+      grind: "",
+      hbw: "",
+      fbw: "",
+      pocketFrontCm: "",
+      pocketRearCm: "",
+      catalogId: ski.id || null,
+      catalogSku: variant?.sku || null,
+      catalogBarcode: variant?.barcode || null
+    }));
+    setRegisterMode("manual");
+  };
+
+  const runBarcodeLookup = async (rawCode) => {
+    const code = String(rawCode || "").trim();
+    if (!code) {
+      setScanError("Skriv inn eller skann en gyldig strekkode / SKU.");
+      return;
+    }
+    setScanError("");
+    setScanLookupCode(code);
+    setScanStatus(`Søker etter «${code}» i lokal skikatalog og smørebod...`);
+    const [sCat, pCat] = await Promise.all([ensureSkisCatalogLoaded(), ensurePreppCatalogLoaded()]);
+    const skiHits = searchSkisCatalog(sCat, code, "Alle", "Alle");
+    const preppHits = searchPreppCatalog(pCat, code, "all");
+    setScanMatches({ skis: skiHits, prepp: preppHits });
+    const total = skiHits.length + preppHits.length;
+    setScanStatus(total > 0 ? `Fant ${skiHits.length} ski-treff og ${preppHits.length} prepp-treff for «${code}».` : `Ingen treff for «${code}».`);
   };
 
   const startCameraScanner = async (target = "new") => {
     setCameraTarget(target);
     setIsScanningCamera(true);
+    setScanError("");
+    setScanMatches({ skis: [], prepp: [] });
+    setScanLookupCode("");
+    setManualBarcodeInput("");
     setScanStatus("Åpner kamera...");
+    ensureSkisCatalogLoaded();
+    ensurePreppCatalogLoaded();
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      setScanError("Kamera er ikke tilgjengelig her. Last opp et bilde eller skriv inn koden manuelt nedenfor.");
+      setScanStatus("");
+      return;
+    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
-        videoRef.current.play();
-        setScanStatus("Pek kameraet mot QR-koden eller etiketten på skien...");
+        await videoRef.current.play();
+        setScanStatus("Pek kameraet mot QR-kode/strekkode og trykk «Les av kode nå».");
       }
     } catch (err) {
-      alert("Klarte ikke å åpne kamera: " + err.message);
-      setIsScanningCamera(false);
+      setScanError("Kunne ikke åpne kamera (" + (err?.message || "ingen tilgang") + "). Bruk bildeopplasting eller manuell kode nedenfor.");
+      setScanStatus("");
     }
   };
 
   const stopCameraScanner = () => {
     if (videoRef.current && videoRef.current.srcObject) {
       videoRef.current.srcObject.getTracks().forEach(t => t.stop());
+      videoRef.current.srcObject = null;
     }
     setIsScanningCamera(false);
   };
 
-  const handleCaptureCameraCode = () => {
-    setScanStatus("Tolker måledata...");
-    setTimeout(() => {
-      stopCameraScanner();
-      const mockResult = "HBW:1.24 FBW:0.22 80-88kg Kästle RX 10 206cm";
-      const parsed = parseQRorBarcodeData(mockResult);
+  const handleCaptureCameraCode = async () => {
+    if (!videoRef.current || !videoRef.current.srcObject) {
+      setScanError("Kameraet er ikke aktivt. Last opp bilde eller skriv inn koden manuelt.");
+      return;
+    }
+    setScanError("");
+    setScanStatus("Dekoder lokalt i nettleseren...");
+    const result = await decodeBarcodeFromSource(videoRef.current);
+    if (!result.ok) {
+      setScanError(result.error);
+      setScanStatus("");
+      return;
+    }
+    setManualBarcodeInput(result.code);
+    await runBarcodeLookup(result.code);
+  };
 
-      if (cameraTarget === "new") {
-        setNewSkiData(prev => ({
-          ...prev,
-          brand: parsed.brand || prev.brand,
-          lengthCm: parsed.lengthCm || prev.lengthCm,
-          weightKgMin: parsed.weightKgMin || prev.weightKgMin,
-          weightKgMax: parsed.weightKgMax || prev.weightKgMax,
-          hbw: parsed.hbw || prev.hbw,
-          fbw: parsed.fbw || prev.fbw
-        }));
-        alert(`✓ QR/Etikett gjenkjent!\nHBW: ${parsed.hbw || '1.24'} mm | FBW: ${parsed.fbw || '0.22'} mm`);
-      } else if (cameraTarget === "detail" && activeSki) {
-        const updated = skis.map(s => s.id === activeSki.id ? {
-          ...s,
-          hbw: parsed.hbw ? parseFloat(parsed.hbw) : s.hbw,
-          fbw: parsed.fbw ? parseFloat(parsed.fbw) : s.fbw,
-          maintenanceLog: [
-            { date: new Date().toISOString().split("T")[0], title: `QR-etikett målt: HBW ${parsed.hbw || '-'} mm, FBW ${parsed.fbw || '-'} mm`, type: "Måling" },
-            ...(s.maintenanceLog || [])
-          ]
-        } : s);
-        persistSkis(updated);
-        alert(`✓ Måledata lagret på ${activeSki.brand} ${activeSki.model}!`);
-      }
-    }, 600);
+  const handleUploadBarcodeImage = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setScanError("");
+    setScanStatus("Leser bilde lokalt...");
+    const result = await decodeBarcodeFromFile(file);
+    if (!result.ok) {
+      setScanError(result.error);
+      setScanStatus("");
+      return;
+    }
+    setManualBarcodeInput(result.code);
+    await runBarcodeLookup(result.code);
   };
 
   const handleScanSkiselectorForNewSki = async (e) => {
@@ -1666,6 +2225,7 @@ export default function Home() {
         notes: `Automatisk avlest fra Skiselector (${file.name}).`
       }));
 
+      setRegisterMode("manual");
       setIsOcrProcessing(false);
       setOcrStatus("");
       alert(`✓ Skiselector-rapport avlest!\n• Vekt: ${fMin}-${fMax} kg\n• HBW: ${fHbw} mm\n• FBW: ${fFbw} mm\n• Lengde: ${fLen} cm\n• Merke: ${fBrand}`);
@@ -1746,13 +2306,15 @@ export default function Home() {
     setTransferTargetMemberId(ski.memberId || "");
     setPassportCopiedLink(false);
     setPassportCopiedPin(false);
+    setPassportCopiedJson(false);
 
     // Synkroniser skien til delt server-lagring slik at delingslenken fungerer direkte
     try {
+      const safeSki = sanitizeSkiForShare(ski);
       const res = await fetch(`/api/ski/${encodeURIComponent(ski.id)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ski })
+        body: JSON.stringify({ ski: safeSki })
       });
       if (res.ok) {
         const data = await res.json();
@@ -1777,7 +2339,7 @@ export default function Home() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          ski: passportModalSki,
+          ski: sanitizeSkiForShare(passportModalSki),
           transferActive: active
         })
       });
@@ -1827,34 +2389,70 @@ export default function Home() {
     }
   };
 
+  const handleCopyJsonExport = (ski) => {
+    const payload = buildSkiCardExport(ski);
+    if (!payload) return;
+    const text = JSON.stringify(payload, null, 2);
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(() => {
+        setPassportCopiedJson(true);
+        setTimeout(() => setPassportCopiedJson(false), 2500);
+      }).catch(() => {
+        prompt("Kopier JSON-kopi av skikort (uten persondata):", text);
+      });
+    } else {
+      prompt("Kopier JSON-kopi av skikort (uten persondata):", text);
+    }
+  };
+
   const handleSaveEditedSki = (e) => {
     e.preventDefault();
     if (!editingSki) return;
-    const cleanNumber = (editingSki.skiNumber || "").trim();
+    setEditError("");
+
+    const targetMemberId = editingSki.memberId || activeMemberId;
+    const validationError = validateSkiInput(editingSki, skis, targetMemberId, editingSki.id);
+    if (validationError) {
+      setEditError(validationError);
+      return;
+    }
+
+    const cleanNumber = normalizeHashToken(editingSki.skiNumber);
+    const cleanTag = normalizeHashToken(editingSki.tag);
     const cleanSki = {
       ...editingSki,
-      skiNumber: cleanNumber.startsWith("#") ? cleanNumber : (cleanNumber ? `#${cleanNumber}` : "#01"),
-      lengthCm: parseInt(editingSki.lengthCm) || 195,
-      weightKgMin: parseFloat(editingSki.weightKgMin) || 60,
-      weightKgMax: parseFloat(editingSki.weightKgMax) || 80,
-      hbw: editingSki.hbw ? parseFloat(editingSki.hbw) : null,
-      fbw: editingSki.fbw ? parseFloat(editingSki.fbw) : null,
-      pocketFrontCm: editingSki.pocketFrontCm ? parseFloat(editingSki.pocketFrontCm) : null,
-      pocketRearCm: editingSki.pocketRearCm ? parseFloat(editingSki.pocketRearCm) : null,
+      skiNumber: cleanNumber || getNextSkiNumber(skis.filter(s => s.id !== editingSki.id && s.memberId === targetMemberId)),
+      tag: cleanTag,
+      brand: String(editingSki.brand || "").trim(),
+      model: String(editingSki.model || "").trim(),
+      camberType: String(editingSki.camberType || "").trim(),
+      grind: String(editingSki.grind || "").trim(),
+      lengthCm: parseOptionalNumber(editingSki.lengthCm),
+      weightKgMin: parseOptionalNumber(editingSki.weightKgMin),
+      weightKgMax: parseOptionalNumber(editingSki.weightKgMax),
+      tempOptimalMin: parseOptionalNumber(editingSki.tempOptimalMin),
+      tempOptimalMax: parseOptionalNumber(editingSki.tempOptimalMax),
+      hbw: parseOptionalNumber(editingSki.hbw),
+      fbw: parseOptionalNumber(editingSki.fbw),
+      pocketFrontCm: parseOptionalNumber(editingSki.pocketFrontCm),
+      pocketRearCm: parseOptionalNumber(editingSki.pocketRearCm),
+      goodOn: normalizeConditionMap(editingSki.goodOn),
+      badOn: normalizeConditionMap(editingSki.badOn),
       updatedAt: new Date().toISOString()
     };
 
     const updated = skis.map(s => s.id === cleanSki.id ? cleanSki : s);
     persistSkis(updated);
 
-    // Oppdater også på server for delingslenken
+    // Oppdater også på server for delingslenken (aldri privat beholdning)
     fetch(`/api/ski/${encodeURIComponent(cleanSki.id)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ski: cleanSki })
+      body: JSON.stringify({ ski: sanitizeSkiForShare(cleanSki) })
     }).catch(() => {});
 
     setEditingSki(null);
+    setEditError("");
   };
 
   const handleClaimSkiDirect = async (e) => {
@@ -1884,17 +2482,32 @@ export default function Home() {
         throw new Error(data.error || "Overføringen feilet. Sjekk koden.");
       }
 
+      const cleanIncoming = sanitizeSkiForShare(data.ski);
+      const claimedId = cleanIncoming.id || ("ski-" + Date.now());
+      const existingSame = skis.find(s => s.id === claimedId);
+      const transferEntry = {
+        date: new Date().toISOString().split("T")[0],
+        title: "Eierskifte: Overtatt via SkiPark Pro digitalt skikort",
+        type: "Overtakelse"
+      };
+      const merged = mergeTechnicalHistory(
+        existingSame || null,
+        {
+          grindHistory: cleanIncoming.grindHistory,
+          maintenanceLog: [transferEntry, ...(cleanIncoming.maintenanceLog || [])]
+        }
+      );
+
       const importedSki = {
-        ...data.ski,
-        id: data.ski.id || ("ski-" + Date.now()),
+        ...cleanIncoming,
+        id: claimedId,
         memberId: activeMemberId,
+        importKind: "transfer",
         isDemo: false,
         transferActive: false,
         transferCode: null,
-        maintenanceLog: [
-          { date: new Date().toISOString().split("T")[0], title: "Eierskifte: Overtatt via SkiPark Pro digitalt skikort", type: "Overtakelse" },
-          ...(data.ski.maintenanceLog || [])
-        ]
+        grindHistory: merged.grindHistory,
+        maintenanceLog: merged.maintenanceLog
       };
 
       const updatedSkis = [importedSki, ...skis.filter(s => s.id !== importedSki.id)];
@@ -1902,7 +2515,7 @@ export default function Home() {
       setShowImportPassportModal(false);
       setImportSkiId("");
       setImportPinCode("");
-      alert(`🎉 Gratulerer! ${importedSki.brand} ${importedSki.model} (${importedSki.skiNumber || ''}) er nå lagt til i din stall.`);
+      alert(`✓ Eierskifte fullført lokalt for ${importedSki.brand} ${importedSki.model} (${importedSki.skiNumber || ''}) med teknisk historikk (uten selgers persondata). Selger sletter selv paret fra sin lokale stall.`);
     } catch (err) {
       alert(err.message);
     } finally {
@@ -1913,43 +2526,17 @@ export default function Home() {
   const handleImportPassport = (jsonString) => {
     try {
       const data = JSON.parse(jsonString.trim());
-      if (!data.brand || !data.model) return alert("Ugyldig skikort. Fant ikke merke eller modell.");
-
-      const importedSki = {
-        id: "ski-" + Date.now(),
-        isDemo: false,
-        memberId: activeMemberId,
-        skiNumber: data.skiNumber || `#${skis.length + 1}`,
-        tag: data.tag || "#overtatt",
-        brand: data.brand,
-        model: data.model,
-        type: data.type || "Klassisk",
-        camberType: data.camberType || "Universal",
-        lengthCm: data.lengthCm || 197,
-        weightKgMin: data.weightKgMin || (currentMember.weightKg - 5),
-        weightKgMax: data.weightKgMax || (currentMember.weightKg + 5),
-        tempOptimalMin: data.tempOptimalMin || -10,
-        tempOptimalMax: data.tempOptimalMax || -2,
-        bindingShift: data.bindingShift || "0",
-        grind: data.grind || "Standard",
-        hbw: data.hbw || null,
-        fbw: data.fbw || null,
-        pocketFrontCm: data.pocketFrontCm || null,
-        pocketRearCm: data.pocketRearCm || null,
-        stravaKm: data.stravaKm || 0,
-        thumbnailUrl: null,
-        receiptUrl: null,
-        notes: `Overtatt ski. ${data.notes || ''}`.trim(),
-        maintenanceLog: [
-          { date: new Date().toISOString().split("T")[0], title: "Overtatt via Digitalt Skikort", type: "Overtakelse" },
-          ...(data.maintenanceLog || [])
-        ]
-      };
-
-      handleAddSki(importedSki);
+      const result = applySkiCardCopyImport(data, skis, activeMemberId);
+      persistSkis(result.skis);
+      setSelectedSkiId(result.ski.id);
       setShowImportPassportModal(false);
       setPassportInputText("");
-      alert(`✓ ${importedSki.brand} ${importedSki.model} er importert!`);
+      setView("detail");
+      if (result.status === "merged") {
+        alert(`✓ Kopien fantes allerede – slo sammen teknisk historikk uten duplikater for ${result.ski.brand} ${result.ski.model}. Originalen er urørt.`);
+      } else {
+        alert(`✓ Importert som kopi (uten persondata): ${result.ski.brand} ${result.ski.model}. Originalen er ikke overført eller slettet.`);
+      }
     } catch (err) {
       alert("Feil ved import: " + err.message);
     }
@@ -1977,8 +2564,9 @@ export default function Home() {
 
   const handleConnectStrava = async (overrideId, overrideSecret) => {
     try {
-      const cId = overrideId || customClientId || (typeof window !== 'undefined' ? localStorage.getItem("skipark_strava_client_id") : "") || "";
-      const cSec = overrideSecret || customClientSecret || (typeof window !== 'undefined' ? localStorage.getItem("skipark_strava_client_secret") : "") || "";
+      const scope = activeScopeRef.current;
+      const cId = overrideId || customClientId || (typeof window !== 'undefined' && scope ? localStorage.getItem(getScopedKey(scope, "strava_client_id")) : "") || "";
+      const cSec = overrideSecret || customClientSecret || (typeof window !== 'undefined' && scope ? localStorage.getItem(getScopedKey(scope, "strava_client_secret")) : "") || "";
 
       let url = `/api/strava/auth-url?origin=${encodeURIComponent(window.location.origin)}`;
       if (cId && cSec) {
@@ -2005,17 +2593,23 @@ export default function Home() {
       alert("Vennligst fyll ut både Client ID og Client Secret fra Strava.");
       return;
     }
-    localStorage.setItem("skipark_strava_client_id", customClientId.trim());
-    localStorage.setItem("skipark_strava_client_secret", customClientSecret.trim());
+    const scope = activeScopeRef.current;
+    if (scope) {
+      localStorage.setItem(getScopedKey(scope, "strava_client_id"), customClientId.trim());
+      localStorage.setItem(getScopedKey(scope, "strava_client_secret"), customClientSecret.trim());
+    }
     setShowStravaConfigModal(false);
     handleConnectStrava(customClientId.trim(), customClientSecret.trim());
   };
 
   const handleDisconnectStrava = () => {
     if (window.confirm("Vil du koble fra Strava?")) {
-      localStorage.removeItem("skipark_strava_token");
-      localStorage.removeItem("skipark_strava_athlete");
-      localStorage.removeItem("skipark_strava_connected");
+      const scope = activeScopeRef.current;
+      if (scope) {
+        localStorage.removeItem(getScopedKey(scope, "strava_token"));
+        localStorage.removeItem(getScopedKey(scope, "strava_athlete"));
+        localStorage.removeItem(getScopedKey(scope, "strava_connected"));
+      }
       setStravaToken(null);
       setStravaAthlete(null);
       setStravaConnected(false);
@@ -2135,96 +2729,133 @@ export default function Home() {
     setUnassignedActivities(unassignedActivities.filter(a => a.id !== act.id));
   };
 
+  const isWeatherReady = Boolean(weatherReady && weatherData && !weatherLoading && weatherSpotKey === getSpotKey(selectedSpot));
+
   const evaluateSki = (ski) => {
-    let score = 100;
+    if (!isWeatherReady) {
+      return {
+        matchScore: null,
+        hasMatch: false,
+        reasons: [],
+        warnings: [],
+        isWeightMatch: null,
+        isTempMatch: null,
+        bindingRecommendation: ski.bindingShift || "0 (Nøytral)",
+        conditionSummary: weatherLoading ? "Henter værdata..." : "Værdata ikke klare"
+      };
+    }
+
     const reasons = [];
     const warnings = [];
+    let score = 50; // nøytralt utgangspunkt når ingen målinger/fører er oppgitt
+    let hasCriteria = false;
 
-    const minW = ski.weightKgMin ?? 70;
-    const maxW = ski.weightKgMax ?? 85;
-    const w = currentMember?.weightKg || 75;
+    const minW = parseOptionalNumber(ski.weightKgMin);
+    const maxW = parseOptionalNumber(ski.weightKgMax);
+    const w = parseOptionalNumber(currentMember?.weightKg);
+    let isWeightMatch = null;
 
-    // 1. Vektmatch
-    const isWeightMatch = w >= minW && w <= maxW;
-    if (isWeightMatch) {
-      reasons.push(`Optimal løpervekt (${w} kg matcher skiens spenn på ${minW}–${maxW} kg)`);
-    } else if (w < minW) {
-      const diff = Math.round((minW - w) * 10) / 10;
-      const penalty = Math.min(35, Math.round(diff * 4));
-      score -= penalty;
-      warnings.push(`Løper er ${diff} kg under skiens vektklasse (${minW}–${maxW} kg) – kan oppleves stiv`);
-    } else {
-      const diff = Math.round((w - maxW) * 10) / 10;
-      const penalty = Math.min(40, Math.round(diff * 4.5));
-      score -= penalty;
-      warnings.push(`Løper er ${diff} kg over skiens vektklasse (${minW}–${maxW} kg) – kan gi subbing`);
+    // 1. Vektmatch (kun hvis faktisk registrert)
+    if (w !== null && (minW !== null || maxW !== null)) {
+      hasCriteria = true;
+      const aboveMin = minW === null || w >= minW;
+      const belowMax = maxW === null || w <= maxW;
+      isWeightMatch = aboveMin && belowMax;
+      if (isWeightMatch) {
+        score += 18;
+        reasons.push(`Vekt passer (${w} kg innenfor ${formatRange(minW, maxW, "kg")})`);
+      } else if (minW !== null && w < minW) {
+        const diff = Math.round((minW - w) * 10) / 10;
+        score -= Math.min(25, Math.round(diff * 3.5));
+        warnings.push(`Løper er ${diff} kg under registrert min-vekt (${minW} kg)`);
+      } else if (maxW !== null && w > maxW) {
+        const diff = Math.round((w - maxW) * 10) / 10;
+        score -= Math.min(28, Math.round(diff * 4));
+        warnings.push(`Løper er ${diff} kg over registrert maks-vekt (${maxW} kg)`);
+      }
     }
 
-    // 2. Temperatur- og førematch
-    let isTempMatch = true;
-    if (weatherData && typeof weatherData.temp === 'number') {
-      const t = weatherData.temp;
-      const tMin = ski.tempOptimalMin ?? -12;
-      const tMax = ski.tempOptimalMax ?? 0;
-
-      if (t >= tMin && t <= tMax) {
-        reasons.push(`Perfekt temperaturområde (${t}°C treffer skiens ${tMin}°C til ${tMax}°C)`);
-      } else if (t < tMin) {
-        isTempMatch = false;
+    // 2. Temperatur- og førematch (kun hvis faktisk registrert)
+    let isTempMatch = null;
+    const t = weatherData?.temp;
+    const tMin = parseOptionalNumber(ski.tempOptimalMin);
+    const tMax = parseOptionalNumber(ski.tempOptimalMax);
+    if (typeof t === 'number' && (tMin !== null || tMax !== null)) {
+      hasCriteria = true;
+      const aboveMin = tMin === null || t >= tMin;
+      const belowMax = tMax === null || t <= tMax;
+      isTempMatch = aboveMin && belowMax;
+      if (isTempMatch) {
+        score += 18;
+        reasons.push(`Temperatur matcher (${t}°C innenfor ${formatRange(tMin, tMax, "°C")})`);
+      } else if (tMin !== null && t < tMin) {
         const diff = Math.round((tMin - t) * 10) / 10;
-        const penalty = Math.min(45, Math.round(diff * 5.5));
-        score -= penalty;
-        warnings.push(`Kaldere enn optimalt (${diff}°C under skiens anbefalte ${tMin}°C)`);
-      } else {
-        isTempMatch = false;
+        score -= Math.min(30, Math.round(diff * 4.5));
+        warnings.push(`${diff}°C kaldere enn oppgitt område`);
+      } else if (tMax !== null && t > tMax) {
         const diff = Math.round((t - tMax) * 10) / 10;
-        const penalty = Math.min(50, Math.round(diff * 7));
-        score -= penalty;
-        warnings.push(`Varmere enn optimalt (${diff}°C over skiens anbefalte ${tMax}°C)`);
-      }
-
-      // Spenn (HBW/FBW) vurdering
-      if (ski.hbw) {
-        const hbw = parseFloat(ski.hbw);
-        if (t <= -4 && hbw <= 1.25 && ski.type !== "Skate") {
-          reasons.push(`Lav/medium spennhøyde (HBW ${hbw} mm) gir topp kontaktflate og lett tråkk`);
-        } else if (t >= -1 && hbw >= 1.28 && ski.type !== "Skate") {
-          reasons.push(`Høyt spenn (HBW ${hbw} mm) gir god klisterklaring i stigning`);
-        } else if (ski.type === "Skate" && hbw >= 1.30) {
-          reasons.push(`Stivt skøytespenn (HBW ${hbw} mm) gir god stabilitet og bæring`);
-        }
-      }
-
-      // Slipestruktur
-      if (ski.grind) {
-        reasons.push(`Struktur: ${ski.grind} tilpasset ${t <= -4 ? 'fin/kald' : 'fuktig/omdannet'} snø`);
+        score -= Math.min(32, Math.round(diff * 5));
+        warnings.push(`${diff}°C varmere enn oppgitt område`);
       }
     }
 
-    // 3. Anbefalt bindingsposisjon
-    let bindingRecommendation = "0 (Nøytral)";
-    if (ski.bindingShift) {
-      bindingRecommendation = ski.bindingShift;
-    } else if (weatherData) {
+    // 3. «Bra på» og «Dårlig på» — fungerer også helt UTEN målinger!
+    // Snøtype og spor gjettes ALDRI fra lufttemperatur; brukes kun når bruker har valgt dem.
+    const goodOn = normalizeConditionMap(ski.goodOn);
+    const badOn = normalizeConditionMap(ski.badOn);
+    const activeConditions = [];
+
+    const tempBucket = getTempBucket(t);
+    if (tempBucket) activeConditions.push({ key: "temp", id: tempBucket, label: `temperatur (${getConditionLabel("temp", tempBucket)})` });
+
+    const humBucket = getHumidityBucket(weatherData?.humidity);
+    if (humBucket) activeConditions.push({ key: "humidity", id: humBucket, label: `fuktighet (${getConditionLabel("humidity", humBucket)})` });
+
+    if (todaySnowType) activeConditions.push({ key: "snow", id: todaySnowType, label: `snøtype (${getConditionLabel("snow", todaySnowType)})` });
+    if (todayTrack) activeConditions.push({ key: "track", id: todayTrack, label: `spor (${getConditionLabel("track", todayTrack)})` });
+
+    activeConditions.forEach(cond => {
+      if (goodOn[cond.key].includes(cond.id)) {
+        hasCriteria = true;
+        score += 14;
+        reasons.push(`Bra på ${cond.label}`);
+      }
+      if (badOn[cond.key].includes(cond.id)) {
+        hasCriteria = true;
+        score -= 24;
+        warnings.push(`Dårlig på ${cond.label}`);
+      }
+    });
+
+    // Målt spenn (kun når registrert)
+    if (ski.hbw !== null && ski.hbw !== undefined && ski.hbw !== "") {
+      reasons.push(`Registrert HBW: ${ski.hbw} mm`);
+    }
+    if (ski.grind) {
+      reasons.push(`Slip: ${ski.grind}`);
+    }
+
+    let bindingRecommendation = ski.bindingShift || "0 (Nøytral)";
+    if (!ski.bindingShift && typeof t === 'number') {
       if (ski.type === "Felleski") {
-        bindingRecommendation = weatherData.temp >= 0 ? "-1 (Bedre glid, hindrer lugging)" : "+1 (Bedre feste på kald snø)";
+        bindingRecommendation = t >= 0 ? "-1 (Bedre glid)" : "+1 (Bedre feste)";
       } else if (ski.type === "Klassisk") {
-        bindingRecommendation = weatherData.temp <= -8 ? "-1 (Rå glid på kald trå snø)" : "0 (Standard)";
-      } else {
-        bindingRecommendation = "0 (Nøytral)";
+        bindingRecommendation = t <= -8 ? "-1 (Bedre glid)" : "0 (Standard)";
       }
     }
 
-    const finalScore = Math.max(15, Math.min(100, Math.round(score)));
+    const finalScore = hasCriteria ? Math.max(10, Math.min(100, Math.round(score))) : 50;
 
     return {
       matchScore: finalScore,
+      hasMatch: true,
+      hasCriteria,
       reasons,
       warnings,
       isWeightMatch,
       isTempMatch,
       bindingRecommendation,
-      conditionSummary: reasons[0] || (isWeightMatch ? "God match på vekt" : "Brukbart alternativ")
+      conditionSummary: reasons[0] || warnings[0] || "Ingen målinger eller førevalg registrert"
     };
   };
 
@@ -2329,8 +2960,8 @@ export default function Home() {
     );
   }
 
-  const memberSkis = skis.filter(s => !s.memberId || s.memberId === activeMemberId || s.memberId === "all");
-  const activeSki = memberSkis.find(s => s.id === selectedSkiId) || memberSkis[0] || skis[0];
+  const memberSkis = skis.filter(s => s.memberId === activeMemberId || s.memberId === "all");
+  const activeSki = memberSkis.find(s => s.id === selectedSkiId) || memberSkis[0] || null;
 
   const memberSkisWithScore = memberSkis.map(s => {
     const evalData = evaluateSki(s);
@@ -2356,7 +2987,7 @@ export default function Home() {
   });
 
   const sortedSkis = [...searchedSkis].sort((a, b) => {
-    if (view === "recommender" || sortBy === "match") return b.matchScore - a.matchScore;
+    if ((view === "recommender" || sortBy === "match") && isWeatherReady) return (b.matchScore ?? 0) - (a.matchScore ?? 0);
     if (sortBy === "number") return (a.skiNumber || "").localeCompare(b.skiNumber || "", undefined, { numeric: true });
     if (sortBy === "km") return (b.stravaKm || 0) - (a.stravaKm || 0);
     return 0;
@@ -2369,11 +3000,17 @@ export default function Home() {
     return true;
   });
 
-  const rankedSkis = [...candidateSkis].sort((a, b) => b.matchScore - a.matchScore);
-  const bestSki = rankedSkis[0] || memberSkisWithScore[0];
-  const bestClassicSki = memberSkisWithScore.filter(s => s.type === "Klassisk" || s.type === "Felleski").sort((a, b) => b.matchScore - a.matchScore)[0];
-  const bestSkateSki = memberSkisWithScore.filter(s => s.type === "Skate").sort((a, b) => b.matchScore - a.matchScore)[0];
-  const waxAdvice = getWaxAdvice(weatherData?.temp, weatherData?.humidity, bestSki?.type || "Klassisk");
+  const rankedSkis = isWeatherReady
+    ? [...candidateSkis].sort((a, b) => (b.matchScore ?? 0) - (a.matchScore ?? 0))
+    : candidateSkis;
+  const bestSki = isWeatherReady ? (rankedSkis[0] || null) : null;
+  const bestClassicSki = isWeatherReady
+    ? memberSkisWithScore.filter(s => s.type === "Klassisk" || s.type === "Felleski").sort((a, b) => (b.matchScore ?? 0) - (a.matchScore ?? 0))[0]
+    : null;
+  const bestSkateSki = isWeatherReady
+    ? memberSkisWithScore.filter(s => s.type === "Skate").sort((a, b) => (b.matchScore ?? 0) - (a.matchScore ?? 0))[0]
+    : null;
+  const waxAdvice = getWaxAdvice(isWeatherReady ? weatherData?.temp : null, isWeatherReady ? weatherData?.humidity : null, bestSki?.type || "Klassisk");
 
   const filteredFaqs = FAQ_ITEMS.filter(item => {
     const matchesCat = faqCategory === "all" || item.category === faqCategory;
@@ -2383,78 +3020,113 @@ export default function Home() {
     return item.question.toLowerCase().includes(q) || item.answer.toLowerCase().includes(q) || item.categoryLabel.toLowerCase().includes(q);
   });
 
+  const activeTab = resolveActiveTab(view, prevTabForPrepp);
+  const hasMultipleCandidates = candidateSkis.length > 1;
+  const hasMultipleMemberSkis = memberSkis.length > 1;
+
+  const openPreppFrom = (originTab) => {
+    setPrevTabForPrepp(originTab);
+    setPreppInitialQuery("");
+    setView("prepp");
+  };
+
+  const handleNavSelect = (tabId) => {
+    if (tabId === "park") {
+      setView("park");
+    } else if (tabId === "history") {
+      setView("history");
+    } else if (tabId === "profile") {
+      setView("profile");
+    } else {
+      setView("recommender");
+    }
+    if (typeof window !== "undefined") window.scrollTo({ top: 0, behavior: "instant" });
+  };
+
+  const combinedHistoryEntries = (() => {
+    const targetSkis = historySkiFilter === "all"
+      ? memberSkis
+      : memberSkis.filter(s => s.id === historySkiFilter);
+    const seen = new Set();
+    const rows = [];
+    for (const s of targetSkis) {
+      const skiLabel = `${s.skiNumber || ''} ${s.brand || ''} ${s.model || ''}`.trim();
+      const logArr = Array.isArray(s.maintenanceLog) ? s.maintenanceLog : [];
+      for (const l of logArr) {
+        const key = `${s.id}|${l.date || ''}|${l.type || ''}|${l.title || ''}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        rows.push({
+          skiId: s.id,
+          skiNumber: s.skiNumber || '#01',
+          skiLabel,
+          date: l.date || '',
+          type: l.type || 'Notat',
+          title: l.title || '',
+          airTempC: l.airTempC,
+          snowTempC: l.snowTempC
+        });
+      }
+      const grindArr = Array.isArray(s.grindHistory) ? s.grindHistory : [];
+      for (const g of grindArr) {
+        const title = `${g.code || ''}${g.note ? ' – ' + g.note : ''}`.trim();
+        const key = `${s.id}|${g.date || ''}|Slip|${title}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        rows.push({
+          skiId: s.id,
+          skiNumber: s.skiNumber || '#01',
+          skiLabel,
+          date: g.date || '',
+          type: 'Slip',
+          title,
+          airTempC: undefined,
+          snowTempC: undefined
+        });
+      }
+    }
+    return rows.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+  })();
+
   return (
-    <div style={{ minHeight: '100vh', background: '#f8fafc', color: '#0f172a', padding: '24px 20px', fontFamily: 'system-ui, sans-serif' }}>
-      <div style={{ maxWidth: '1080px', margin: '0 auto' }}>
+    <div className="sp-main">
+      <div className="sp-container">
 
-        {/* TOPP-BAR */}
-        <header style={{ background: '#ffffff', borderRadius: '20px', padding: '16px 24px', border: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '16px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
-            <RacingSkiLogo size={44} />
-            <div>
-              <h1 style={{ fontSize: '22px', fontWeight: '800', margin: 0 }}>SkiPark <span style={{ color: '#0284c7' }}>Pro</span></h1>
-              <p style={{ margin: 0, fontSize: '13px', color: '#64748b' }}>Skiselector OCR, QR & Strava-synk</p>
+        {/* KOMPAKT TOPP-BAR: LOGO + ENKEL LØPERVELGER */}
+        <header style={{ background: '#ffffff', borderRadius: '18px', padding: '10px 14px', border: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', minWidth: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
+            <RacingSkiLogo size={36} />
+            <div style={{ minWidth: 0 }}>
+              <h1 style={{ fontSize: '18px', fontWeight: '800', margin: 0, lineHeight: 1.15, whiteSpace: 'nowrap' }}>
+                SkiPark <span style={{ color: '#0284c7' }}>Pro</span>
+              </h1>
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-            <button
-              onClick={() => setShowHelpModal(true)}
-              title="Hjelp & Q&A (Spørsmål og svar om måledata og skivalg)"
-              style={{ background: '#eff6ff', border: '1.5px solid #93c5fd', color: '#0369a1', padding: '8px 12px', borderRadius: '12px', fontSize: '13px', fontWeight: '800', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px' }}
-            >
-              <span style={{ fontSize: '15px' }}>ℹ️</span>
-              <span>Q&A / Hjelp</span>
-            </button>
-
-            <button
-              onClick={() => setShowStravaModal(true)}
-              style={{ background: stravaConnected ? '#fff7ed' : '#f8fafc', border: '1.5px solid ' + (stravaConnected ? '#fc4c02' : '#cbd5e1'), color: stravaConnected ? '#ea580c' : '#475569', padding: '8px 14px', borderRadius: '12px', fontSize: '13px', fontWeight: '800', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px' }}
-            >
-              <span>🚴</span>
-              <span>{stravaConnected ? (stravaAthlete?.firstname ? `Strava (${stravaAthlete.firstname})` : "Strava (Tilkoblet)") : "Koble Strava"}</span>
-            </button>
-
-            <button
-              onClick={() => setShowImportPassportModal(true)}
-              style={{ background: '#f0fdf4', border: '1.5px solid #059669', color: '#059669', padding: '8px 14px', borderRadius: '12px', fontSize: '13px', fontWeight: '800', cursor: 'pointer' }}
-            >
-              📥 Motta skikort
-            </button>
-
-            <div style={{ background: '#f1f5f9', border: '1px solid #cbd5e1', padding: '6px 12px', borderRadius: '12px', display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <span style={{ fontSize: '13px', fontWeight: '700' }}>Løper:</span>
-              <select
-                value={activeMemberId}
-                onChange={(e) => setActiveMemberId(e.target.value)}
-                style={{ background: '#ffffff', border: '1px solid #94a3b8', color: '#0284c7', padding: '6px 12px', borderRadius: '8px', fontSize: '13px', fontWeight: '700', cursor: 'pointer' }}
-              >
-                {members.map(m => (
-                  <option key={m.id} value={m.id}>{m.name} ({m.weightKg} kg)</option>
-                ))}
-              </select>
-              <button
-                onClick={() => {
-                  const nyVekt = prompt(`Juster vekt for ${currentMember.name} (kg):`, currentMember.weightKg);
-                  if (nyVekt) handleUpdateCurrentWeight(nyVekt);
-                }}
-                style={{ background: '#ffffff', border: '1px solid #0284c7', color: '#0284c7', borderRadius: '8px', padding: '6px 10px', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer' }}
-              >
-                ✎ {currentMember.weightKg} kg
-              </button>
-              <button
-                onClick={() => setShowAddMember(true)}
-                style={{ background: '#059669', border: 'none', color: '#fff', borderRadius: '8px', padding: '6px 10px', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer' }}
-              >
-                +
-              </button>
-            </div>
-
-            <button onClick={handleLogout} style={{ background: '#ffffff', border: '1px solid #cbd5e1', padding: '8px 14px', borderRadius: '10px', fontSize: '13px', cursor: 'pointer' }}>
-              Logg ut
-            </button>
-          </div>
+          <select
+            aria-label="Velg løper"
+            className="sp-header-select"
+            value={activeMemberId}
+            onChange={(e) => {
+              persistActiveMember(e.target.value);
+              setSelectedSkiId(null);
+              setHistorySkiFilter("all");
+            }}
+            style={{ background: '#f8fafc', border: '1.5px solid #cbd5e1', color: '#0f172a', padding: '8px 10px', borderRadius: '12px', fontSize: '13px', fontWeight: '700', cursor: 'pointer', minWidth: 0 }}
+          >
+            {members.map(m => (
+              <option key={m.id} value={m.id}>{m.name} ({m.weightKg} kg)</option>
+            ))}
+          </select>
         </header>
+
+        {/* RESPONSIV NAVIGASJON: FAST BUNNMENY PÅ MOBIL, FANER ØVERST PÅ DESKTOP */}
+        <AppNav
+          activeTab={activeTab}
+          onSelect={handleNavSelect}
+          placement="both"
+          skiCount={memberSkis.length}
+        />
 
         {/* OCR PROSESSERING STATUS */}
         {isOcrProcessing && (
@@ -2467,22 +3139,145 @@ export default function Home() {
           </div>
         )}
 
-        {/* KAMERA SCANNER */}
+        {/* KAMERA / STREKKODE / QR SCANNER (LOKAL DEKODING UTEN AI) */}
         {isScanningCamera && (
           <div style={{ background: '#0f172a', borderRadius: '16px', padding: '16px', color: '#fff', marginTop: '16px', textAlign: 'center' }}>
-            <div style={{ position: 'relative', maxWidth: '360px', margin: '0 auto', overflow: 'hidden', borderRadius: '12px' }}>
-              <video ref={videoRef} style={{ width: '100%', height: '220px', objectFit: 'cover' }} />
-              <div style={{ position: 'absolute', top: '15%', left: '10%', right: '10%', bottom: '15%', border: '2px dashed #38bdf8', borderRadius: '8px' }} />
+            <div style={{ position: 'relative', maxWidth: '360px', margin: '0 auto', overflow: 'hidden', borderRadius: '12px', background: '#020617' }}>
+              <video ref={videoRef} playsInline muted style={{ width: '100%', height: '210px', objectFit: 'cover' }} />
+              <div style={{ position: 'absolute', top: '15%', left: '10%', right: '10%', bottom: '15%', border: '2px dashed #38bdf8', borderRadius: '8px', pointerEvents: 'none' }} />
             </div>
-            <div style={{ margin: '10px 0', fontSize: '13px', color: '#93c5fd' }}>{scanStatus}</div>
-            <div style={{ display: 'flex', gap: '10px', justifyContent: 'center' }}>
-              <button onClick={handleCaptureCameraCode} style={{ background: '#059669', color: '#fff', border: 'none', padding: '8px 16px', borderRadius: '8px', fontWeight: 'bold', cursor: 'pointer' }}>
+
+            {scanStatus && <div style={{ margin: '10px 0 6px 0', fontSize: '13px', color: '#93c5fd' }}>{scanStatus}</div>}
+            {scanError && (
+              <div style={{ margin: '8px auto', maxWidth: '460px', background: '#7f1d1d', border: '1px solid #ef4444', color: '#fee2e2', borderRadius: '10px', padding: '8px 12px', fontSize: '12px' }}>
+                {scanError}
+              </div>
+            )}
+
+            <input
+              type="file"
+              accept="image/*"
+              ref={qrFileInputRef}
+              style={{ display: 'none' }}
+              onChange={handleUploadBarcodeImage}
+            />
+
+            <div style={{ display: 'flex', gap: '8px', justifyContent: 'center', flexWrap: 'wrap', marginTop: '10px' }}>
+              <button type="button" onClick={handleCaptureCameraCode} style={{ minHeight: '44px', background: '#059669', color: '#fff', border: 'none', padding: '9px 14px', borderRadius: '10px', fontWeight: 'bold', cursor: 'pointer', fontSize: '13px' }}>
                 ✓ Les av kode nå
               </button>
-              <button onClick={stopCameraScanner} style={{ background: '#334155', color: '#fff', border: 'none', padding: '8px 14px', borderRadius: '8px', cursor: 'pointer' }}>
-                Avbryt
+              <button type="button" onClick={() => qrFileInputRef.current?.click()} style={{ minHeight: '44px', background: '#0284c7', color: '#fff', border: 'none', padding: '9px 14px', borderRadius: '10px', fontWeight: 'bold', cursor: 'pointer', fontSize: '13px' }}>
+                🖼️ Last opp bilde
+              </button>
+              <button type="button" onClick={stopCameraScanner} style={{ minHeight: '44px', background: '#334155', color: '#fff', border: 'none', padding: '9px 14px', borderRadius: '10px', cursor: 'pointer', fontSize: '13px' }}>
+                Lukk
               </button>
             </div>
+
+            {/* MANUELL RESERVE / SØK */}
+            <form
+              onSubmit={(e) => { e.preventDefault(); runBarcodeLookup(manualBarcodeInput); }}
+              style={{ display: 'flex', gap: '8px', maxWidth: '440px', margin: '12px auto 0 auto' }}
+            >
+              <input
+                type="text"
+                value={manualBarcodeInput}
+                onChange={(e) => setManualBarcodeInput(e.target.value)}
+                placeholder="Manuell kode / EAN-13 / SKU..."
+                style={{ flex: 1, minWidth: 0, minHeight: '44px', padding: '9px 12px', borderRadius: '10px', border: '1px solid #475569', background: '#1e293b', color: '#fff', fontSize: '13px' }}
+              />
+              <button type="submit" style={{ minHeight: '44px', background: '#38bdf8', color: '#0f172a', border: 'none', borderRadius: '10px', padding: '9px 14px', fontWeight: '800', cursor: 'pointer', fontSize: '13px' }}>
+                Søk
+              </button>
+            </form>
+
+            {/* UKJENT KODE -> TYDELIG MANUELL RESERVE */}
+            {scanLookupCode && scanMatches.skis.length === 0 && scanMatches.prepp.length === 0 && (
+              <div style={{ marginTop: '12px', maxWidth: '440px', marginLeft: 'auto', marginRight: 'auto', background: '#1e293b', border: '1px solid #475569', borderRadius: '12px', padding: '12px', fontSize: '12px', color: '#e2e8f0' }}>
+                <div style={{ marginBottom: '8px' }}>Ingen treff for «{scanLookupCode}».</div>
+                {cameraTarget !== "prepp" && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      stopCameraScanner();
+                      setRegisterMode("manual");
+                      setView("manual");
+                    }}
+                    style={{ minHeight: '44px', background: '#0284c7', color: '#fff', border: 'none', borderRadius: '10px', padding: '8px 14px', fontSize: '13px', fontWeight: '700', cursor: 'pointer' }}
+                  >
+                    Registrer ski manuelt
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* TREFFLISTE (VISER ALLE TVETYDIGE TREFF) */}
+            {(scanMatches.skis.length > 0 || scanMatches.prepp.length > 0) && (
+              <div style={{ marginTop: '14px', textAlign: 'left', maxWidth: '540px', marginLeft: 'auto', marginRight: 'auto', background: '#1e293b', borderRadius: '12px', padding: '12px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <div style={{ fontSize: '12px', fontWeight: '800', color: '#f8fafc' }}>
+                  Treff for «{scanLookupCode}» {(scanMatches.skis.length + scanMatches.prepp.length) > 1 ? '– flere/tvetydige treff, velg manuelt:' : ':'}
+                </div>
+                {scanMatches.skis.map((entry) => (
+                  <div key={entry.ski.id} style={{ background: '#0f172a', border: '1px solid #334155', borderRadius: '8px', padding: '8px 10px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                    <div style={{ fontSize: '13px', fontWeight: '800', color: '#38bdf8' }}>
+                      🎿 {entry.ski.brand} {entry.ski.model} ({entry.ski.style})
+                    </div>
+                    <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                      {entry.matchedVariants.length === 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleConfirmCatalogVariant(entry.ski, null);
+                            stopCameraScanner();
+                            setView("manual");
+                          }}
+                          style={{ minHeight: '44px', background: '#0284c7', color: '#fff', border: 'none', borderRadius: '8px', padding: '6px 10px', fontSize: '12px', fontWeight: '700', cursor: 'pointer' }}
+                        >
+                          Velg modell
+                        </button>
+                      ) : entry.matchedVariants.slice(0, 6).map((v, vi) => (
+                        <button
+                          key={vi}
+                          type="button"
+                          onClick={() => {
+                            handleConfirmCatalogVariant(entry.ski, v);
+                            stopCameraScanner();
+                            setView("manual");
+                          }}
+                          style={{ minHeight: '44px', background: '#0284c7', color: '#fff', border: 'none', borderRadius: '8px', padding: '6px 10px', fontSize: '12px', fontWeight: '700', cursor: 'pointer' }}
+                        >
+                          Velg {v.label || v.lengthCm || 'variant'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+                {scanMatches.prepp.map(({ item, matchedViaAmbiguousEan }) => (
+                  <div key={item.id} style={{ background: '#0f172a', border: matchedViaAmbiguousEan ? '1px solid #f59e0b' : '1px solid #334155', borderRadius: '8px', padding: '8px 10px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                    <div>
+                      <div style={{ fontSize: '13px', fontWeight: '800', color: '#f8fafc' }}>
+                        🧴 {item._cat === 'grinds' ? `${item.provider} ${item.code}` : `${item.brand} ${item.name}`}
+                      </div>
+                      <div style={{ fontSize: '11px', color: matchedViaAmbiguousEan ? '#fbbf24' : '#94a3b8' }}>
+                        {CATEGORY_LABELS[item._cat] || item._cat}
+                        {matchedViaAmbiguousEan ? ' • Tvetydig EAN-13' : ''}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPreppInitialQuery(scanLookupCode);
+                        stopCameraScanner();
+                        setView("prepp");
+                      }}
+                      style={{ minHeight: '44px', background: '#059669', color: '#fff', border: 'none', borderRadius: '8px', padding: '6px 12px', fontSize: '12px', fontWeight: '700', cursor: 'pointer' }}
+                    >
+                      Åpne i bod
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -2833,42 +3628,50 @@ export default function Home() {
                     <strong style={{ fontSize: '17px', color: '#5b21b6' }}>{passportModalSki.brand} {passportModalSki.model}</strong>
                   </div>
                   <div style={{ fontSize: '13px', color: '#6d28d9' }}>
-                    {passportModalSki.type} • {passportModalSki.lengthCm} cm • HBW: {passportModalSki.hbw ? `${passportModalSki.hbw} mm` : '-'} • Slip: {passportModalSki.grind || 'Standard'}
+                    {passportModalSki.type} • {passportModalSki.lengthCm ? `${passportModalSki.lengthCm} cm` : 'Lengde ikke oppgitt'} • HBW: {passportModalSki.hbw !== null && passportModalSki.hbw !== undefined && passportModalSki.hbw !== "" ? `${passportModalSki.hbw} mm` : 'Ikke målt'} • Slip: {passportModalSki.grind || 'Ikke oppgitt'}
                   </div>
                 </div>
                 <div style={{ background: '#ffffff', padding: '6px 12px', borderRadius: '10px', border: '1px solid #e9d5ff', textAlign: 'right' }}>
                   <div style={{ fontSize: '10px', fontWeight: '800', color: '#6d28d9', textTransform: 'uppercase' }}>Løpervekt</div>
-                  <div style={{ fontSize: '14px', fontWeight: '900', color: '#5b21b6' }}>{passportModalSki.weightKgMin}-{passportModalSki.weightKgMax} kg</div>
+                  <div style={{ fontSize: '14px', fontWeight: '900', color: '#5b21b6' }}>{formatRange(passportModalSki.weightKgMin, passportModalSki.weightKgMax, 'kg')}</div>
                 </div>
               </div>
 
-              {/* SEKSJON 1: OFFENTLIG DELINGSLENKE (FINN.NO) */}
+              {/* SEKSJON 1: OFFENTLIG DELINGSLENKE & KOPI */}
               <div style={{ background: '#f8fafc', padding: '16px', borderRadius: '16px', border: '1.5px solid #e2e8f0', marginBottom: '16px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', fontWeight: '900', color: '#0f172a', marginBottom: '6px' }}>
                   <span>🔗</span>
-                  <span>1. OFFENTLIG DELINGSLENKE (F.EKS. FINN.NO)</span>
+                  <span>1. DELING / KOPI (UTEN EIERSKIFTE)</span>
                 </div>
                 <p style={{ margin: '0 0 10px 0', fontSize: '12px', color: '#64748b', lineHeight: 1.4 }}>
-                  Lenken er åpen og kan leses uten innlogging. Viser fullstendige mål, Skiselector spennkurve, slip og notater.
+                  Lenken kan leses uten innlogging og inneholder kun tekniske data og historikk (uten persondata). JSON-kopi oppretter en selvstendig kopi og sletter ikke paret ditt.
                 </p>
                 <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                   <input
                     type="text"
                     readOnly
                     value={typeof window !== 'undefined' ? `${window.location.origin}/ski/${passportModalSki.id}` : `/ski/${passportModalSki.id}`}
-                    style={{ flex: 1, minWidth: '220px', background: '#ffffff', border: '1.5px solid #cbd5e1', borderRadius: '10px', padding: '8px 12px', fontSize: '12px', color: '#334155', fontWeight: '600' }}
+                    style={{ flex: 1, minWidth: 0, minHeight: '44px', background: '#ffffff', border: '1.5px solid #cbd5e1', borderRadius: '10px', padding: '8px 12px', fontSize: '12px', color: '#334155', fontWeight: '600' }}
                   />
                   <button
+                    type="button"
                     onClick={() => handleCopyShareLink(passportModalSki)}
-                    style={{ background: passportCopiedLink ? '#dcfce7' : '#0284c7', color: passportCopiedLink ? '#15803d' : '#ffffff', border: 'none', padding: '8px 14px', borderRadius: '10px', fontWeight: '800', fontSize: '12px', cursor: 'pointer', whiteSpace: 'nowrap' }}
+                    style={{ minHeight: '44px', background: passportCopiedLink ? '#dcfce7' : '#0284c7', color: passportCopiedLink ? '#15803d' : '#ffffff', border: 'none', padding: '8px 14px', borderRadius: '10px', fontWeight: '800', fontSize: '12px', cursor: 'pointer', whiteSpace: 'nowrap' }}
                   >
                     {passportCopiedLink ? '✓ Kopiert!' : '📋 Kopier lenke'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyJsonExport(passportModalSki)}
+                    style={{ minHeight: '44px', background: passportCopiedJson ? '#dcfce7' : '#ffffff', color: passportCopiedJson ? '#15803d' : '#334155', border: '1px solid #cbd5e1', padding: '8px 12px', borderRadius: '10px', fontWeight: '800', fontSize: '12px', cursor: 'pointer', whiteSpace: 'nowrap' }}
+                  >
+                    {passportCopiedJson ? '✓ JSON kopiert!' : 'Kopier JSON-kopi'}
                   </button>
                   <a
                     href={`/ski/${passportModalSki.id}`}
                     target="_blank"
                     rel="noreferrer"
-                    style={{ background: '#f1f5f9', color: '#334155', textDecoration: 'none', padding: '8px 12px', borderRadius: '10px', fontWeight: '800', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '4px', border: '1px solid #cbd5e1' }}
+                    style={{ minHeight: '44px', background: '#f1f5f9', color: '#334155', textDecoration: 'none', padding: '8px 12px', borderRadius: '10px', fontWeight: '800', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '4px', border: '1px solid #cbd5e1' }}
                   >
                     <span>👁️</span>
                     <span>Åpne skikort</span>
@@ -2876,12 +3679,12 @@ export default function Home() {
                 </div>
               </div>
 
-              {/* SEKSJON 2: SIKKER OVERFØRING AV EIERSKAP MED PIN-KODE */}
+              {/* SEKSJON 2: FAKTISK EIERSKIFTE MED ENGANGSKODE */}
               <div style={{ background: passportModalSki.transferActive ? '#f0fdf4' : '#fafafa', padding: '16px', borderRadius: '16px', border: '1.5px solid ' + (passportModalSki.transferActive ? '#86efac' : '#e2e8f0'), marginBottom: '16px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px', gap: '8px', flexWrap: 'wrap' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', fontWeight: '900', color: passportModalSki.transferActive ? '#166534' : '#0f172a' }}>
                     <span>{passportModalSki.transferActive ? '🎉' : '🔒'}</span>
-                    <span>2. SIKKER OVERFØRING AV EIERSKAP</span>
+                    <span>2. FAKTISK EIERSKIFTE (PIN-KODE)</span>
                   </div>
                   <span style={{ fontSize: '11px', fontWeight: '800', padding: '3px 8px', borderRadius: '6px', background: passportModalSki.transferActive ? '#bbf7d0' : '#e2e8f0', color: passportModalSki.transferActive ? '#166534' : '#64748b' }}>
                     {passportModalSki.transferActive ? 'AKTIV OVERFØRING' : 'LÅST / PRIVAT'}
@@ -2890,29 +3693,32 @@ export default function Home() {
 
                 <p style={{ margin: '0 0 12px 0', fontSize: '12px', color: passportModalSki.transferActive ? '#15803d' : '#64748b', lineHeight: 1.4 }}>
                   {passportModalSki.transferActive
-                    ? 'Overføring er nå aktivert! Gi den 4-sifrede koden under til kjøper. Kjøper åpner delingslenken, trykker «Overta / Importer ski», taster koden og skien flyttes automatisk.'
-                    : 'Skien kan IKKE importeres av tilfeldige som har lenken. Du må aktivere overføring for å generere en midlertidig 4-sifret kode som du gir til kjøper.'}
+                    ? 'Overføring er aktivert. Gi den 4-sifrede engangskoden til kjøper. Koden deaktiveres etter bruk. Fordi stallen lagres lokalt i nettleseren, sletter du selv paret fra din stall etter salg.'
+                    : 'Aktiver engangskode for å la kjøper overta paret med teknisk historikk (uten persondata).'}
                 </p>
 
                 {passportModalSki.transferActive ? (
                   <div style={{ background: '#ffffff', border: '2px dashed #86efac', borderRadius: '12px', padding: '14px', textAlign: 'center', marginBottom: '10px' }}>
                     <div style={{ fontSize: '11px', fontWeight: '800', color: '#166534', textTransform: 'uppercase', marginBottom: '4px' }}>
-                      Midlertidig overføringskode (PIN for kjøper)
+                      Engangskode (PIN for kjøper)
                     </div>
                     <div style={{ fontSize: '32px', fontWeight: '900', letterSpacing: '0.25em', color: '#15803d', fontFamily: 'monospace' }}>
-                      {passportModalSki.transferCode || '4829'}
+                      {passportModalSki.transferCode || '—'}
                     </div>
-                    <div style={{ display: 'flex', justifyContent: 'center', gap: '8px', marginTop: '10px' }}>
+                    <div style={{ display: 'flex', justifyContent: 'center', gap: '8px', marginTop: '10px', flexWrap: 'wrap' }}>
                       <button
-                        onClick={() => handleCopyTransferPin(passportModalSki.transferCode || '4829')}
-                        style={{ background: passportCopiedPin ? '#dcfce7' : '#16a34a', color: passportCopiedPin ? '#15803d' : '#ffffff', border: 'none', padding: '7px 14px', borderRadius: '8px', fontWeight: '800', fontSize: '12px', cursor: 'pointer' }}
+                        type="button"
+                        disabled={!passportModalSki.transferCode}
+                        onClick={() => handleCopyTransferPin(passportModalSki.transferCode)}
+                        style={{ minHeight: '44px', background: passportCopiedPin ? '#dcfce7' : '#16a34a', color: passportCopiedPin ? '#15803d' : '#ffffff', border: 'none', padding: '7px 14px', borderRadius: '8px', fontWeight: '800', fontSize: '12px', cursor: passportModalSki.transferCode ? 'pointer' : 'not-allowed' }}
                       >
                         {passportCopiedPin ? '✓ PIN kopiert!' : '📋 Kopier PIN'}
                       </button>
                       <button
+                        type="button"
                         disabled={passportTransferLoading}
                         onClick={() => handleToggleTransfer(false)}
-                        style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', padding: '7px 14px', borderRadius: '8px', fontWeight: '800', fontSize: '12px', cursor: 'pointer' }}
+                        style={{ minHeight: '44px', background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', padding: '7px 14px', borderRadius: '8px', fontWeight: '800', fontSize: '12px', cursor: 'pointer' }}
                       >
                         🛑 Deaktiver overføring
                       </button>
@@ -2920,12 +3726,13 @@ export default function Home() {
                   </div>
                 ) : (
                   <button
+                    type="button"
                     disabled={passportTransferLoading}
                     onClick={() => handleToggleTransfer(true)}
-                    style={{ background: '#16a34a', color: '#ffffff', border: 'none', padding: '10px 18px', borderRadius: '10px', fontWeight: '800', fontSize: '13px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px' }}
+                    style={{ minHeight: '44px', background: '#16a34a', color: '#ffffff', border: 'none', padding: '10px 18px', borderRadius: '10px', fontWeight: '800', fontSize: '13px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px' }}
                   >
                     <span>🔑</span>
-                    <span>{passportTransferLoading ? 'Aktiverer...' : 'Aktiver overføring & generer 4-sifret kode'}</span>
+                    <span>{passportTransferLoading ? 'Aktiverer...' : 'Aktiver eierskifte & lag engangskode'}</span>
                   </button>
                 )}
               </div>
@@ -3039,13 +3846,16 @@ export default function Home() {
                 </div>
               </form>
 
-              {/* FALLBACK: JSON IMPORT */}
+              {/* FALLBACK: JSON KOPI-IMPORT */}
               <div style={{ marginTop: '16px', paddingTop: '14px', borderTop: '1px solid #e2e8f0' }}>
                 <details style={{ fontSize: '12px', color: '#64748b' }}>
-                  <summary style={{ cursor: 'pointer', fontWeight: '700' }}>Eller importer fra JSON-sikkerhetskopi</summary>
+                  <summary style={{ cursor: 'pointer', fontWeight: '700', color: '#0369a1' }}>Importer kopi (JSON) – ikke eierskifte</summary>
                   <div style={{ marginTop: '8px' }}>
+                    <div style={{ fontSize: '11px', color: '#475569', marginBottom: '6px' }}>
+                      Lager en kopi uten persondata og bevarer teknisk historikk (uten duplikater). Originalen slettes ikke.
+                    </div>
                     <textarea
-                      placeholder="Lim inn rå JSON-skikortkode her..."
+                      placeholder="Lim inn JSON-skikortkopi her..."
                       value={passportInputText}
                       onChange={(e) => setPassportInputText(e.target.value)}
                       rows="3"
@@ -3054,9 +3864,9 @@ export default function Home() {
                     <button
                       type="button"
                       onClick={() => handleImportPassport(passportInputText)}
-                      style={{ marginTop: '6px', background: '#0284c7', color: '#fff', border: 'none', padding: '6px 12px', borderRadius: '8px', fontWeight: '700', fontSize: '12px', cursor: 'pointer' }}
+                      style={{ minHeight: '44px', marginTop: '6px', background: '#0284c7', color: '#fff', border: 'none', padding: '8px 14px', borderRadius: '10px', fontWeight: '700', fontSize: '13px', cursor: 'pointer' }}
                     >
-                      Importer JSON
+                      Importer som kopi
                     </button>
                   </div>
                 </details>
@@ -3066,57 +3876,143 @@ export default function Home() {
           </div>
         )}
 
+        {/* MODAL FOR Å LEGGE TIL NY LØPER */}
+        {showAddMember && (
+          <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.65)', zIndex: 99999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}>
+            <div style={{ background: '#ffffff', borderRadius: '22px', padding: '22px', maxWidth: '420px', width: '100%', boxShadow: '0 20px 40px rgba(0,0,0,0.25)', border: '1.5px solid #059669' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
+                <h3 style={{ margin: 0, fontSize: '19px', fontWeight: '900', color: '#0f172a' }}>
+                  Legg til løper
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => { setShowAddMember(false); setAddMemberError(""); }}
+                  aria-label="Lukk dialog"
+                  style={{ background: '#f1f5f9', border: 'none', borderRadius: '8px', width: '36px', height: '36px', fontSize: '16px', cursor: 'pointer' }}
+                >
+                  ✕
+                </button>
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  handleAddMember(newMemberName, newMemberWeight);
+                }}
+                style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}
+              >
+                <div>
+                  <label style={{ display: 'block', fontSize: '13px', fontWeight: '800', color: '#0f172a', marginBottom: '5px' }}>
+                    Navn
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    autoFocus
+                    placeholder="F.eks. Anna eller Martin"
+                    value={newMemberName}
+                    onChange={(e) => { setNewMemberName(e.target.value); if (addMemberError) setAddMemberError(""); }}
+                    style={{ width: '100%', padding: '12px 14px', borderRadius: '12px', border: '1.5px solid #cbd5e1', fontSize: '16px', boxSizing: 'border-box' }}
+                  />
+                </div>
+
+                <div>
+                  <label style={{ display: 'block', fontSize: '13px', fontWeight: '800', color: '#0f172a', marginBottom: '5px' }}>
+                    Vekt (kg)
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    required
+                    placeholder="F.eks. 68"
+                    value={newMemberWeight}
+                    onChange={(e) => { setNewMemberWeight(e.target.value); if (addMemberError) setAddMemberError(""); }}
+                    style={{ width: '100%', padding: '12px 14px', borderRadius: '12px', border: '1.5px solid #cbd5e1', fontSize: '16px', boxSizing: 'border-box' }}
+                  />
+                </div>
+
+                {addMemberError && (
+                  <div style={{ background: '#fef2f2', border: '1px solid #fecaca', color: '#b91c1c', padding: '10px 12px', borderRadius: '10px', fontSize: '13px', fontWeight: '700' }}>
+                    {addMemberError}
+                  </div>
+                )}
+
+                <div style={{ display: 'flex', gap: '10px', marginTop: '4px' }}>
+                  <button
+                    type="submit"
+                    style={{ flex: 1, background: '#059669', color: '#ffffff', border: 'none', padding: '13px', borderRadius: '12px', fontWeight: '800', fontSize: '15px', cursor: 'pointer' }}
+                  >
+                    Lagre løper
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setShowAddMember(false); setAddMemberError(""); }}
+                    style={{ background: '#f1f5f9', color: '#475569', border: 'none', padding: '13px 16px', borderRadius: '12px', fontWeight: '700', fontSize: '14px', cursor: 'pointer' }}
+                  >
+                    Avbryt
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
+
         {/* MODAL FOR Å REDIGERE EKSISTERENDE SKIPAR */}
         {editingSki && (
           <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.65)', zIndex: 99999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}>
-            <div style={{ background: '#ffffff', borderRadius: '24px', padding: '28px', maxWidth: '580px', width: '100%', maxHeight: '90vh', overflowY: 'auto', boxShadow: '0 20px 40px rgba(0,0,0,0.25)', border: '1.5px solid #0284c7' }}>
+            <div style={{ background: '#ffffff', borderRadius: '24px', padding: '22px', maxWidth: '580px', width: '100%', maxHeight: '90vh', overflowY: 'auto', boxShadow: '0 20px 40px rgba(0,0,0,0.25)', border: '1.5px solid #0284c7' }}>
               
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <span style={{ fontSize: '22px' }}>✎</span>
-                  <h3 style={{ margin: 0, fontSize: '19px', fontWeight: '900', color: '#0f172a' }}>
-                    Rediger skipar: {editingSki.brand} {editingSki.model}
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', gap: '10px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                  <span style={{ fontSize: '20px' }}>✎</span>
+                  <h3 style={{ margin: 0, fontSize: '18px', fontWeight: '900', color: '#0f172a', wordBreak: 'break-word' }}>
+                    Rediger: {editingSki.brand} {editingSki.model}
                   </h3>
                 </div>
                 <button
-                  onClick={() => setEditingSki(null)}
-                  style={{ background: '#f1f5f9', border: 'none', borderRadius: '8px', width: '32px', height: '32px', fontSize: '15px', cursor: 'pointer' }}
+                  type="button"
+                  onClick={() => { setEditingSki(null); setEditError(""); }}
+                  style={{ background: '#f1f5f9', border: 'none', borderRadius: '8px', width: '34px', height: '34px', fontSize: '15px', cursor: 'pointer', flexShrink: 0 }}
                 >
                   ✕
                 </button>
               </div>
 
               <form onSubmit={handleSaveEditedSki} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                {editError && (
+                  <div style={{ background: '#fef2f2', border: '1px solid #fecaca', color: '#b91c1c', padding: '10px 12px', borderRadius: '10px', fontSize: '13px', fontWeight: '700' }}>
+                    {editError}
+                  </div>
+                )}
                 
                 {/* PAR-NUMMER & STRAVA TAG */}
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '12px' }}>
                   <div>
                     <label style={{ display: 'block', fontSize: '12px', fontWeight: '800', color: '#0f172a', marginBottom: '4px' }}>
                       Par-nummer / ID (f.eks. #01)
                     </label>
                     <input
                       type="text"
-                      required
                       value={editingSki.skiNumber || ''}
-                      onChange={(e) => setEditingSki({ ...editingSki, skiNumber: e.target.value })}
+                      onChange={(e) => { setEditingSki({ ...editingSki, skiNumber: e.target.value }); if (editError) setEditError(""); }}
                       style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '2px solid #0284c7', fontSize: '14px', fontWeight: '800', boxSizing: 'border-box' }}
                     />
                   </div>
                   <div>
                     <label style={{ display: 'block', fontSize: '12px', fontWeight: '800', color: '#0f172a', marginBottom: '4px' }}>
-                      Strava #tag (f.eks. #speedmax)
+                      Strava #tag (valgfritt)
                     </label>
                     <input
                       type="text"
                       value={editingSki.tag || ''}
-                      onChange={(e) => setEditingSki({ ...editingSki, tag: e.target.value })}
+                      onChange={(e) => { setEditingSki({ ...editingSki, tag: e.target.value }); if (editError) setEditError(""); }}
                       style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1.5px solid #cbd5e1', fontSize: '14px', boxSizing: 'border-box' }}
                     />
                   </div>
                 </div>
 
                 {/* MERKE & MODELL */}
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '12px' }}>
                   <div>
                     <label style={{ display: 'block', fontSize: '12px', fontWeight: '800', color: '#0f172a', marginBottom: '4px' }}>
                       Merke
@@ -3144,7 +4040,7 @@ export default function Home() {
                 </div>
 
                 {/* STILART, LENGDE, SLIP */}
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '10px' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '10px' }}>
                   <div>
                     <label style={{ display: 'block', fontSize: '12px', fontWeight: '800', color: '#0f172a', marginBottom: '4px' }}>
                       Stilart
@@ -3152,7 +4048,7 @@ export default function Home() {
                     <select
                       value={editingSki.type || 'Klassisk'}
                       onChange={(e) => setEditingSki({ ...editingSki, type: e.target.value })}
-                      style={{ width: '100%', padding: '10px', borderRadius: '10px', border: '1.5px solid #cbd5e1', fontSize: '13px' }}
+                      style={{ width: '100%', padding: '10px', borderRadius: '10px', border: '1.5px solid #cbd5e1', fontSize: '13px', boxSizing: 'border-box' }}
                     >
                       <option>Klassisk</option>
                       <option>Skate</option>
@@ -3161,11 +4057,13 @@ export default function Home() {
                   </div>
                   <div>
                     <label style={{ display: 'block', fontSize: '12px', fontWeight: '800', color: '#0f172a', marginBottom: '4px' }}>
-                      Lengde (cm)
+                      Lengde (cm, valgfritt)
                     </label>
                     <input
-                      type="number"
-                      value={editingSki.lengthCm || 195}
+                      type="text"
+                      inputMode="decimal"
+                      placeholder="Ikke oppgitt"
+                      value={editingSki.lengthCm ?? ''}
                       onChange={(e) => setEditingSki({ ...editingSki, lengthCm: e.target.value })}
                       style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1.5px solid #cbd5e1', fontSize: '13px', boxSizing: 'border-box' }}
                     />
@@ -3184,41 +4082,91 @@ export default function Home() {
                   </div>
                 </div>
 
+                {/* KAMMERPROFIL */}
+                <div>
+                  <label style={{ display: 'block', fontSize: '12px', fontWeight: '800', color: '#0f172a', marginBottom: '4px' }}>
+                    Kammerprofil (valgfritt)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="F.eks. Cold / Universal / Plus"
+                    value={editingSki.camberType || ''}
+                    onChange={(e) => setEditingSki({ ...editingSki, camberType: e.target.value })}
+                    style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1.5px solid #cbd5e1', fontSize: '13px', boxSizing: 'border-box' }}
+                  />
+                </div>
+
                 {/* VEKTOMRÅDE */}
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '12px' }}>
                   <div>
                     <label style={{ display: 'block', fontSize: '12px', fontWeight: '800', color: '#0f172a', marginBottom: '4px' }}>
-                      Min vekt (kg)
+                      Min vekt (kg, valgfritt)
                     </label>
                     <input
-                      type="number"
-                      value={editingSki.weightKgMin || 60}
+                      type="text"
+                      inputMode="decimal"
+                      placeholder="Ikke oppgitt"
+                      value={editingSki.weightKgMin ?? ''}
                       onChange={(e) => setEditingSki({ ...editingSki, weightKgMin: e.target.value })}
                       style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1.5px solid #cbd5e1', fontSize: '13px', boxSizing: 'border-box' }}
                     />
                   </div>
                   <div>
                     <label style={{ display: 'block', fontSize: '12px', fontWeight: '800', color: '#0f172a', marginBottom: '4px' }}>
-                      Maks vekt (kg)
+                      Maks vekt (kg, valgfritt)
                     </label>
                     <input
-                      type="number"
-                      value={editingSki.weightKgMax || 80}
+                      type="text"
+                      inputMode="decimal"
+                      placeholder="Ikke oppgitt"
+                      value={editingSki.weightKgMax ?? ''}
                       onChange={(e) => setEditingSki({ ...editingSki, weightKgMax: e.target.value })}
                       style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1.5px solid #cbd5e1', fontSize: '13px', boxSizing: 'border-box' }}
                     />
                   </div>
                 </div>
 
+                {/* OPTIMAL TEMPERATUR */}
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '12px' }}>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '12px', fontWeight: '800', color: '#0f172a', marginBottom: '4px' }}>
+                      Min temp (°C, valgfritt)
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      placeholder="F.eks. -12"
+                      value={editingSki.tempOptimalMin ?? ''}
+                      onChange={(e) => setEditingSki({ ...editingSki, tempOptimalMin: e.target.value })}
+                      style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1.5px solid #cbd5e1', fontSize: '13px', boxSizing: 'border-box' }}
+                    />
+                  </div>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '12px', fontWeight: '800', color: '#0f172a', marginBottom: '4px' }}>
+                      Maks temp (°C, valgfritt)
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      placeholder="F.eks. -4"
+                      value={editingSki.tempOptimalMax ?? ''}
+                      onChange={(e) => setEditingSki({ ...editingSki, tempOptimalMax: e.target.value })}
+                      style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1.5px solid #cbd5e1', fontSize: '13px', boxSizing: 'border-box' }}
+                    />
+                  </div>
+                </div>
+
                 {/* SKISELECTOR VERDIER */}
-                <div style={{ background: '#f8fafc', padding: '12px', borderRadius: '12px', border: '1px solid #e2e8f0', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                <div style={{ background: '#f8fafc', padding: '12px', borderRadius: '12px', border: '1px solid #e2e8f0', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: '10px' }}>
                   <div>
                     <label style={{ display: 'block', fontSize: '11px', fontWeight: '800', color: '#0284c7', marginBottom: '3px' }}>
                       HBW (Halvvekt mm)
                     </label>
                     <input
                       type="text"
-                      value={editingSki.hbw || ''}
+                      inputMode="decimal"
+                      placeholder="Ikke målt"
+                      value={editingSki.hbw ?? ''}
                       onChange={(e) => setEditingSki({ ...editingSki, hbw: e.target.value })}
                       style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '13px', boxSizing: 'border-box' }}
                     />
@@ -3229,12 +4177,63 @@ export default function Home() {
                     </label>
                     <input
                       type="text"
-                      value={editingSki.fbw || ''}
+                      inputMode="decimal"
+                      placeholder="Ikke målt"
+                      value={editingSki.fbw ?? ''}
                       onChange={(e) => setEditingSki({ ...editingSki, fbw: e.target.value })}
                       style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '13px', boxSizing: 'border-box' }}
                     />
                   </div>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '11px', fontWeight: '800', color: '#059669', marginBottom: '3px' }}>
+                      Lomme foran (cm)
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      placeholder="Ikke målt"
+                      value={editingSki.pocketFrontCm ?? ''}
+                      onChange={(e) => setEditingSki({ ...editingSki, pocketFrontCm: e.target.value })}
+                      style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '13px', boxSizing: 'border-box' }}
+                    />
+                  </div>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '11px', fontWeight: '800', color: '#059669', marginBottom: '3px' }}>
+                      Lomme bak (cm)
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      placeholder="Ikke målt"
+                      value={editingSki.pocketRearCm ?? ''}
+                      onChange={(e) => setEditingSki({ ...editingSki, pocketRearCm: e.target.value })}
+                      style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '13px', boxSizing: 'border-box' }}
+                    />
+                  </div>
                 </div>
+
+                {/* BRA PÅ / DÅRLIG PÅ */}
+                <ConditionChipEditor
+                  title="Bra på (valgfritt)"
+                  accentColor="#166534"
+                  bgActive="#dcfce7"
+                  borderActive="#22c55e"
+                  textActive="#14532d"
+                  value={editingSki.goodOn}
+                  oppositeValue={editingSki.badOn}
+                  onChange={(nextGood, nextBad) => setEditingSki({ ...editingSki, goodOn: nextGood, badOn: nextBad })}
+                />
+
+                <ConditionChipEditor
+                  title="Dårlig på (valgfritt)"
+                  accentColor="#991b1b"
+                  bgActive="#fee2e2"
+                  borderActive="#ef4444"
+                  textActive="#7f1d1d"
+                  value={editingSki.badOn}
+                  oppositeValue={editingSki.goodOn}
+                  onChange={(nextBad, nextGood) => setEditingSki({ ...editingSki, badOn: nextBad, goodOn: nextGood })}
+                />
 
                 {/* NOTATER / MERKNADER / SLIP */}
                 <div>
@@ -3260,7 +4259,7 @@ export default function Home() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setEditingSki(null)}
+                    onClick={() => { setEditingSki(null); setEditError(""); }}
                     style={{ background: '#f1f5f9', color: '#475569', border: 'none', padding: '12px 16px', borderRadius: '12px', fontWeight: '700', fontSize: '13px', cursor: 'pointer' }}
                   >
                     Avbryt
@@ -3273,32 +4272,27 @@ export default function Home() {
           </div>
         )}
 
-        {/* LIVE YR VÆR-BANNER MED STEDSVELGER OG SØK */}
-        <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '20px', padding: '18px 22px', marginTop: '16px', boxShadow: '0 4px 12px -2px rgba(15, 23, 42, 0.05)' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '16px' }}>
-            
-            {/* VÆRDATA FRA YR */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
-              <div style={{ background: '#f0f9ff', border: '1px solid #bae6fd', width: '56px', height: '56px', borderRadius: '16px', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '30px' }}>
-                {weatherLoading ? '⏳' : (weatherData?.conditionIcon || '🌤️')}
-              </div>
-              <div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                  <span style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#0284c7', fontWeight: '800' }}>
-                    Yr.no Værvarsel
-                  </span>
-                  {weatherData?.conditionText && (
-                    <span style={{ fontSize: '12px', color: '#475569', fontWeight: '600' }}>
-                      • {weatherData.conditionText}
-                    </span>
-                  )}
+        {/* KOMPAKT STED/VÆR-BANNER (KUN I DAG) */}
+        {view === "recommender" && (
+          <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '18px', padding: '12px 14px', marginTop: '12px', boxShadow: '0 2px 8px rgba(15, 23, 42, 0.04)' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
+                <div style={{ background: '#f0f9ff', border: '1px solid #bae6fd', width: '44px', height: '44px', borderRadius: '12px', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '22px', flexShrink: 0 }}>
+                  {weatherLoading ? '⏳' : (weatherData?.conditionIcon || '🌤️')}
                 </div>
-                <div style={{ display: 'flex', alignItems: 'baseline', gap: '10px' }}>
-                  <span style={{ fontSize: '26px', fontWeight: '900', color: weatherData?.temp <= 0 ? '#0284c7' : '#ea580c', letterSpacing: '-0.02em' }}>
-                    {weatherLoading ? 'Henter...' : (weatherData ? `${weatherData.temp > 0 ? '+' : ''}${weatherData.temp}°C` : '–°C')}
-                  </span>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: '22px', fontWeight: '900', color: weatherData?.temp <= 0 ? '#0284c7' : '#ea580c', lineHeight: 1.1 }}>
+                      {weatherLoading ? 'Henter...' : (weatherData ? `${weatherData.temp > 0 ? '+' : ''}${weatherData.temp}°C` : '–°C')}
+                    </span>
+                    {weatherData?.conditionText && (
+                      <span style={{ fontSize: '12px', color: '#475569', fontWeight: '600' }}>
+                        {weatherData.conditionText}
+                      </span>
+                    )}
+                  </div>
                   {weatherData && (
-                    <div style={{ display: 'flex', gap: '10px', fontSize: '12px', color: '#64748b', fontWeight: '600' }}>
+                    <div style={{ display: 'flex', gap: '8px', fontSize: '11px', color: '#64748b', fontWeight: '600', flexWrap: 'wrap', marginTop: '2px' }}>
                       <span>💧 {weatherData.humidity}%</span>
                       <span>💨 {weatherData.windSpeed} m/s</span>
                       {weatherData.precipitation > 0 && (
@@ -3308,60 +4302,44 @@ export default function Home() {
                   )}
                 </div>
               </div>
-            </div>
 
-            {/* AKTIVT STED OG HANDLINGER */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                <div style={{ fontSize: '11px', color: '#64748b', fontWeight: '700' }}>Valgt sted:</div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  <select
-                    value={selectedSpot.name}
-                    onChange={(e) => {
-                      const found = spots.find(s => s.name === e.target.value);
-                      if (found) handleSelectSpot(found);
-                    }}
-                    style={{ background: '#f8fafc', border: '1.5px solid #cbd5e1', color: '#0f172a', padding: '8px 12px', borderRadius: '10px', fontSize: '14px', fontWeight: '700', cursor: 'pointer', maxWidth: '210px' }}
-                  >
-                    {spots.map((s, idx) => (
-                      <option key={`${s.name}-${idx}`} value={s.name}>
-                        📍 {s.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div style={{ display: 'flex', gap: '8px', marginTop: '16px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', flex: '1 1 200px', justifyContent: 'flex-end' }}>
+                <select
+                  aria-label="Velg sted"
+                  value={selectedSpot.name}
+                  onChange={(e) => {
+                    const found = spots.find(s => s.name === e.target.value);
+                    if (found) handleSelectSpot(found);
+                  }}
+                  style={{ flex: '1 1 130px', minWidth: 0, maxWidth: '100%', minHeight: '44px', background: '#f8fafc', border: '1.5px solid #cbd5e1', color: '#0f172a', padding: '8px 10px', borderRadius: '10px', fontSize: '13px', fontWeight: '700', cursor: 'pointer' }}
+                >
+                  {spots.map((s, idx) => (
+                    <option key={`${s.name}-${idx}`} value={s.name}>
+                      📍 {s.name}
+                    </option>
+                  ))}
+                </select>
                 <button
+                  type="button"
                   onClick={() => setShowSpotModal(true)}
-                  style={{ background: '#0284c7', color: '#ffffff', border: 'none', padding: '9px 14px', borderRadius: '10px', fontSize: '13px', fontWeight: '700', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px' }}
+                  style={{ minHeight: '44px', background: '#0284c7', color: '#ffffff', border: 'none', padding: '0 12px', borderRadius: '10px', fontSize: '13px', fontWeight: '700', cursor: 'pointer', whiteSpace: 'nowrap' }}
                   title="Søk opp skiløyper, steder og kommuner"
                 >
-                  🔍 Søk sted
+                  🔍 Sted
                 </button>
-
                 <button
+                  type="button"
                   onClick={handleUseCurrentLocation}
                   disabled={isLocatingGps}
-                  style={{ background: '#f8fafc', border: '1.5px solid #cbd5e1', color: '#334155', padding: '9px 12px', borderRadius: '10px', fontSize: '13px', fontWeight: '700', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px' }}
+                  style={{ minHeight: '44px', background: '#f8fafc', border: '1.5px solid #cbd5e1', color: '#334155', padding: '0 11px', borderRadius: '10px', fontSize: '13px', fontWeight: '700', cursor: 'pointer', whiteSpace: 'nowrap' }}
                   title="Hent posisjon der du er nå"
                 >
-                  {isLocatingGps ? '⏳ Henter...' : '🧭 Min posisjon'}
-                </button>
-
-                <button
-                  onClick={() => setView("recommender")}
-                  style={{ background: view === 'recommender' ? '#0f172a' : '#eff6ff', border: '1.5px solid #0284c7', color: view === 'recommender' ? '#ffffff' : '#0284c7', padding: '9px 16px', borderRadius: '10px', fontWeight: '800', fontSize: '13px', cursor: 'pointer' }}
-                >
-                  ⚡ Skivelger & Smøring
+                  {isLocatingGps ? '⏳' : '🧭'}
                 </button>
               </div>
-
             </div>
-
           </div>
-        </div>
+        )}
 
         {/* MODAL / SKUFF FOR Å SØKE OPP ELLER ENDRE YR-STED */}
         {showSpotModal && (
@@ -3525,243 +4503,308 @@ export default function Home() {
           </div>
         )}
 
-        {/* FANER */}
-        <nav style={{ display: 'flex', gap: '10px', margin: '20px 0', flexWrap: 'wrap' }}>
-          <button
-            onClick={() => setView("park")}
-            style={{ background: view === 'park' ? '#0f172a' : '#fff', color: view === 'park' ? '#fff' : '#000', border: '1px solid #cbd5e1', padding: '12px 20px', borderRadius: '14px', fontWeight: '700', cursor: 'pointer' }}
-          >
-            🎿 {getPossessiveTitle(currentMember, user)} ({memberSkis.length})
-          </button>
-          <button
-            onClick={() => setView("recommender")}
-            style={{ background: view === 'recommender' ? '#0284c7' : '#fff', color: view === 'recommender' ? '#fff' : '#0f172a', border: '1px solid ' + (view === 'recommender' ? '#0284c7' : '#cbd5e1'), padding: '12px 20px', borderRadius: '14px', fontWeight: '700', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px' }}
-          >
-            ⚡ Dagens Skivelger {bestSki && <span style={{ background: view === 'recommender' ? 'rgba(255,255,255,0.25)' : '#e0f2fe', color: view === 'recommender' ? '#fff' : '#0369a1', fontSize: '11px', padding: '2px 7px', borderRadius: '10px', fontWeight: '800' }}>{bestSki.matchScore}%</span>}
-          </button>
-          <button
-            onClick={() => setView("manual")}
-            style={{ background: view === 'manual' ? '#059669' : '#fff', color: view === 'manual' ? '#fff' : '#000', border: '1px solid #cbd5e1', padding: '12px 20px', borderRadius: '14px', fontWeight: '700', cursor: 'pointer' }}
-          >
-            ➕ Registrer ski
-          </button>
-        </nav>
+        {/* 0. MIN SMØREBOD */}
+        {view === "prepp" && (
+          <div style={{ marginTop: '12px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+              <button
+                type="button"
+                onClick={() => setView(prevTabForPrepp === "profile" ? "profile" : "recommender")}
+                style={{ minHeight: '44px', background: '#fff', border: '1px solid #cbd5e1', padding: '8px 14px', borderRadius: '12px', fontWeight: '700', fontSize: '13px', cursor: 'pointer' }}
+              >
+                ← Tilbake til {prevTabForPrepp === "profile" ? "Profil" : "I dag"}
+              </button>
+            </div>
+            <PreppBod
+              key={preppInitialQuery || "default"}
+              items={preppItems}
+              loading={preppCatalogLoading}
+              error={preppCatalogError}
+              inventory={preppInventory}
+              onUpdateInventory={handleUpdatePreppInventory}
+              weatherAirTemp={isWeatherReady ? weatherData?.temp : null}
+              onOpenScanner={() => startCameraScanner("prepp")}
+              initialQuery={preppInitialQuery}
+            />
+          </div>
+        )}
 
-        {/* 1. DAGENS SKIVELGER VISNING */}
+        {/* 1. I DAG (STARTVISNING) */}
         {view === "recommender" && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '20px', marginBottom: '24px' }}>
-            
-            {/* HOVEDANBEFALING / BESTE PAR I DAG */}
-            {bestSki ? (
-              <div style={{ background: 'linear-gradient(135deg, #091322 0%, #1e293b 100%)', color: '#ffffff', borderRadius: '24px', padding: '26px', boxShadow: '0 12px 30px -8px rgba(2, 132, 199, 0.25)', border: '1.5px solid #38bdf8' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '16px', marginBottom: '18px' }}>
-                  <div>
-                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', background: '#38bdf8', color: '#091322', padding: '5px 12px', borderRadius: '16px', fontSize: '12px', fontWeight: '900', marginBottom: '10px', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                      <span>🥇 Dagens 1. valg i skiparken</span>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginTop: '12px', marginBottom: '20px' }}>
+
+            {/* STILART-FILTER */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '6px', background: '#f1f5f9', padding: '4px', borderRadius: '14px' }}>
+              {[
+                { id: "Alle", label: `Alle (${memberSkisWithScore.length})` },
+                { id: "Klassisk", label: "Klassisk" },
+                { id: "Skate", label: "Skøyting" }
+              ].map(tab => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setRecommenderStyle(tab.id)}
+                  style={{ minHeight: '44px', background: recommenderStyle === tab.id ? '#ffffff' : 'transparent', color: recommenderStyle === tab.id ? '#0284c7' : '#475569', border: 'none', padding: '8px 6px', borderRadius: '10px', fontSize: '13px', fontWeight: '800', cursor: 'pointer', boxShadow: recommenderStyle === tab.id ? '0 1px 3px rgba(0,0,0,0.08)' : 'none', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            {/* VALGFRITT FØREVALG (SAMMENFOLDET) */}
+            <details style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '16px', padding: '10px 14px' }}>
+              <summary style={{ cursor: 'pointer', fontSize: '13px', fontWeight: '700', color: '#0f172a', minHeight: '28px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <span>
+                  Snøtype og spor (valgfritt)
+                  {(todaySnowType || todayTrack) ? ' • valgt' : ''}
+                </span>
+              </summary>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '10px', marginTop: '10px' }}>
+                <div>
+                  <label style={{ display: 'block', fontSize: '11px', fontWeight: '700', color: '#64748b', marginBottom: '4px' }}>Snøtype</label>
+                  <select
+                    value={todaySnowType}
+                    onChange={(e) => setTodaySnowType(e.target.value)}
+                    style={{ width: '100%', minHeight: '44px', padding: '9px 10px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '13px', background: '#f8fafc' }}
+                  >
+                    <option value="">Ikke valgt</option>
+                    {CONDITION_GROUPS.find(g => g.key === "snow").options.map(opt => (
+                      <option key={opt.id} value={opt.id}>{opt.label}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: '11px', fontWeight: '700', color: '#64748b', marginBottom: '4px' }}>Spor</label>
+                  <select
+                    value={todayTrack}
+                    onChange={(e) => setTodayTrack(e.target.value)}
+                    style={{ width: '100%', minHeight: '44px', padding: '9px 10px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '13px', background: '#f8fafc' }}
+                  >
+                    <option value="">Ikke valgt</option>
+                    {CONDITION_GROUPS.find(g => g.key === "track").options.map(opt => (
+                      <option key={opt.id} value={opt.id}>{opt.label}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginTop: '8px' }}>
+                <span style={{ fontSize: '11px', color: '#64748b' }}>Velges manuelt – gjettes ikke fra lufttemperatur.</span>
+                {(todaySnowType || todayTrack) && (
+                  <button
+                    type="button"
+                    onClick={() => { setTodaySnowType(""); setTodayTrack(""); }}
+                    style={{ minHeight: '44px', background: '#f1f5f9', border: '1px solid #cbd5e1', color: '#475569', borderRadius: '10px', padding: '6px 12px', fontSize: '12px', fontWeight: '700', cursor: 'pointer' }}
+                  >
+                    Nullstill
+                  </button>
+                )}
+              </div>
+            </details>
+
+            {/* ANBEFALING (GRUNN KUN VED FLERE RELEVANTE PAR) */}
+            {!isWeatherReady ? (
+              <div style={{ background: '#f0f9ff', border: '1.5px solid #bae6fd', borderRadius: '18px', padding: '20px', textAlign: 'center', color: '#0369a1' }}>
+                <div style={{ fontSize: '24px', marginBottom: '6px' }}>⏳</div>
+                <div style={{ fontWeight: '800', fontSize: '15px', marginBottom: '4px' }}>
+                  {weatherLoading ? `Henter værdata for ${selectedSpot.name}...` : `Venter på værdata for ${selectedSpot.name}`}
+                </div>
+                <div style={{ fontSize: '12px', color: '#0284c7' }}>
+                  Anbefaling skjules til værdata er klare.
+                </div>
+              </div>
+            ) : candidateSkis.length === 0 ? (
+              <div style={{ background: '#ffffff', borderRadius: '18px', padding: '24px', textAlign: 'center', border: '1px solid #e2e8f0' }}>
+                <div style={{ fontSize: '32px', marginBottom: '8px' }}>🎿</div>
+                <h3 style={{ margin: '0 0 6px 0', fontSize: '17px' }}>
+                  {memberSkis.length === 0
+                    ? `Ingen ski for ${currentMember.name} ennå`
+                    : `Ingen ${recommenderStyle.toLowerCase()}-ski for ${currentMember.name}`}
+                </h3>
+                <p style={{ color: '#64748b', fontSize: '13px', margin: '0 0 14px 0', lineHeight: 1.45 }}>
+                  {memberSkis.length === 0
+                    ? 'Søk i katalogen, skann etikett, last opp Skiselector-bilde eller legg inn manuelt. Data lagres kun lokalt i denne nettleseren (per konto/demo).'
+                    : 'Registrer et par i denne stilarten, eller velg «Alle» over.'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => { setSavedSkiConfirmation(null); setRegisterError(""); setRegisterMode("search"); setView("manual"); }}
+                  style={{ minHeight: '44px', background: '#059669', color: '#fff', border: 'none', padding: '10px 20px', borderRadius: '12px', fontWeight: '800', fontSize: '14px', cursor: 'pointer' }}
+                >
+                  {memberSkis.length === 0 ? 'Registrer første skipar' : '+ Registrer ski'}
+                </button>
+              </div>
+            ) : !hasMultipleCandidates && bestSki ? (
+              <div style={{ background: '#ffffff', borderRadius: '18px', padding: '18px', border: '1px solid #e2e8f0', boxShadow: '0 2px 8px rgba(15, 23, 42, 0.04)' }}>
+                <div style={{ fontSize: '12px', fontWeight: '700', color: '#64748b', marginBottom: '6px' }}>
+                  Ditt eneste par i valgt stilart
+                </div>
+                <h2 style={{ margin: 0, fontSize: '21px', fontWeight: '900', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <span style={{ background: '#0f172a', color: '#38bdf8', padding: '2px 8px', borderRadius: '6px', fontSize: '13px' }}>{bestSki.skiNumber || '#01'}</span>
+                  <span>{bestSki.brand} {bestSki.model}</span>
+                </h2>
+                <div style={{ marginTop: '8px', fontSize: '13px', color: '#475569', display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                  <span>{bestSki.type}</span>
+                  <span>• {bestSki.lengthCm ? `${bestSki.lengthCm} cm` : 'Lengde ikke oppgitt'}</span>
+                  <span>• Slip: <strong style={{ color: '#0f172a' }}>{bestSki.grind || 'Ikke oppgitt'}</strong></span>
+                </div>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '14px' }}>
+                  <button
+                    type="button"
+                    onClick={() => { setSelectedSkiId(bestSki.id); setView("detail"); }}
+                    style={{ flex: 1, minHeight: '44px', background: '#0284c7', color: '#ffffff', border: 'none', padding: '10px 16px', borderRadius: '12px', fontWeight: '800', fontSize: '14px', cursor: 'pointer' }}
+                  >
+                    Se detaljer & logg
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setView("park")}
+                    style={{ minHeight: '44px', background: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', padding: '10px 14px', borderRadius: '12px', fontWeight: '700', fontSize: '13px', cursor: 'pointer' }}
+                  >
+                    Mine ski
+                  </button>
+                </div>
+              </div>
+            ) : bestSki ? (
+              <div style={{ background: 'linear-gradient(135deg, #091322 0%, #1e293b 100%)', color: '#ffffff', borderRadius: '20px', padding: '18px', boxShadow: '0 10px 24px -8px rgba(2, 132, 199, 0.25)', border: '1.5px solid #38bdf8' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px', flexWrap: 'wrap', marginBottom: '12px' }}>
+                  <div style={{ minWidth: 0, flex: '1 1 200px' }}>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', background: '#38bdf8', color: '#091322', padding: '4px 10px', borderRadius: '12px', fontSize: '11px', fontWeight: '900', marginBottom: '8px', textTransform: 'uppercase', letterSpacing: '0.03em' }}>
+                      <span>🥇 Anbefalt i dag</span>
                     </div>
-                    <div style={{ fontSize: '13px', color: '#93c5fd', fontWeight: '600', marginBottom: '4px' }}>
-                      Forhold på {selectedSpot.name}: {weatherData ? `${weatherData.temp > 0 ? '+' : ''}${weatherData.temp}°C, ${weatherData.conditionText}` : 'Laster vær...'} • Løper: {currentMember.name} ({currentMember.weightKg} kg)
-                    </div>
-                    <h2 style={{ margin: 0, fontSize: '28px', fontWeight: '900', letterSpacing: '-0.02em', display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                    <h2 style={{ margin: 0, fontSize: '22px', fontWeight: '900', letterSpacing: '-0.02em', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                       <span>{bestSki.brand} {bestSki.model}</span>
-                      <span style={{ fontSize: '16px', color: '#94a3b8', fontWeight: '700' }}>{bestSki.skiNumber || '#01'}</span>
+                      <span style={{ fontSize: '14px', color: '#94a3b8', fontWeight: '700' }}>{bestSki.skiNumber}</span>
                     </h2>
-                    <div style={{ marginTop: '8px', fontSize: '14px', color: '#cbd5e1', display: 'flex', gap: '16px', flexWrap: 'wrap' }}>
-                      <span>Stilart: <strong style={{ color: '#ffffff' }}>{bestSki.type}</strong></span>
-                      <span>Lengde: <strong style={{ color: '#ffffff' }}>{bestSki.lengthCm} cm</strong></span>
-                      <span>Vektspenn: <strong style={{ color: '#ffffff' }}>{bestSki.weightKgMin}–{bestSki.weightKgMax} kg</strong></span>
-                      <span>Optimal temp: <strong style={{ color: '#ffffff' }}>{bestSki.tempOptimalMin}°C til {bestSki.tempOptimalMax}°C</strong></span>
+                    <div style={{ marginTop: '6px', fontSize: '12px', color: '#cbd5e1', display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                      <span>{bestSki.type}</span>
+                      <span>• {bestSki.lengthCm ? `${bestSki.lengthCm} cm` : 'Lengde ikke oppgitt'}</span>
+                      <span>• Slip: <strong style={{ color: '#ffffff' }}>{bestSki.grind || 'Ikke oppgitt'}</strong></span>
                     </div>
                   </div>
 
-                  {/* MATCH SCORE */}
-                  <div style={{ textAlign: 'center', background: 'rgba(255, 255, 255, 0.08)', padding: '16px 22px', borderRadius: '20px', border: '1px solid rgba(255, 255, 255, 0.15)', minWidth: '130px' }}>
-                    <div style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.06em', color: '#94a3b8', fontWeight: '800' }}>Dagens match</div>
-                    <div style={{ fontSize: '42px', fontWeight: '900', color: bestSki.matchScore >= 85 ? '#4ade80' : (bestSki.matchScore >= 70 ? '#38bdf8' : '#facc15'), lineHeight: 1.1, margin: '4px 0' }}>
+                  <div style={{ textAlign: 'center', background: 'rgba(255, 255, 255, 0.08)', padding: '10px 14px', borderRadius: '14px', border: '1px solid rgba(255, 255, 255, 0.15)', minWidth: '88px' }}>
+                    <div style={{ fontSize: '10px', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#94a3b8', fontWeight: '800' }}>Match</div>
+                    <div style={{ fontSize: '28px', fontWeight: '900', color: bestSki.matchScore >= 85 ? '#4ade80' : (bestSki.matchScore >= 70 ? '#38bdf8' : '#facc15'), lineHeight: 1.1 }}>
                       {bestSki.matchScore}%
-                    </div>
-                    <div style={{ fontSize: '12px', color: '#e2e8f0', fontWeight: '700' }}>
-                      {bestSki.matchScore >= 85 ? '🌟 Beste valg' : (bestSki.matchScore >= 70 ? '✓ Godt valg' : '⚠️ Vurder annet')}
                     </div>
                   </div>
                 </div>
 
-                {/* HVORFOR DETTE PARET VINNER I DAG */}
-                <div style={{ background: 'rgba(255, 255, 255, 0.05)', borderRadius: '18px', padding: '18px', marginBottom: '18px', border: '1px solid rgba(255, 255, 255, 0.1)' }}>
-                  <div style={{ fontSize: '13px', fontWeight: '800', color: '#38bdf8', marginBottom: '10px', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                    💡 Hvorfor dette paret anbefales for deg i dag:
+                {/* GRUNN (KUN VED FLERE RELEVANTE PAR) */}
+                <div style={{ background: 'rgba(255, 255, 255, 0.06)', borderRadius: '14px', padding: '12px', marginBottom: '12px', border: '1px solid rgba(255, 255, 255, 0.1)' }}>
+                  <div style={{ fontSize: '11px', fontWeight: '800', color: '#38bdf8', marginBottom: '6px', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                    Grunnlag ({selectedSpot.name}, {weatherData.temp > 0 ? '+' : ''}{weatherData.temp}°C):
                   </div>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', fontSize: '14px' }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', fontSize: '13px' }}>
+                    {bestSki.reasons?.length === 0 && bestSki.warnings?.length === 0 && (
+                      <div style={{ color: '#cbd5e1', fontSize: '12px' }}>
+                        Ingen målinger eller «Bra på»/«Dårlig på»-valg passer dagens forhold ennå.
+                      </div>
+                    )}
                     {bestSki.reasons?.map((reason, idx) => (
-                      <div key={idx} style={{ display: 'flex', alignItems: 'center', gap: '10px', color: '#f8fafc' }}>
-                        <span style={{ color: '#4ade80', fontSize: '16px', fontWeight: 'bold' }}>✓</span>
+                      <div key={idx} style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', color: '#f8fafc' }}>
+                        <span style={{ color: '#4ade80', fontWeight: 'bold' }}>✓</span>
                         <span>{reason}</span>
                       </div>
                     ))}
                     {bestSki.warnings?.map((warn, idx) => (
-                      <div key={idx} style={{ display: 'flex', alignItems: 'center', gap: '10px', color: '#fef08a' }}>
-                        <span style={{ fontSize: '15px' }}>⚠️</span>
+                      <div key={idx} style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', color: '#fef08a' }}>
+                        <span>⚠️</span>
                         <span>{warn}</span>
                       </div>
                     ))}
                   </div>
-
-                  {/* SPENN OG BINDINGSRÅD */}
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '12px', marginTop: '16px', paddingTop: '14px', borderTop: '1px solid rgba(255, 255, 255, 0.1)' }}>
-                    <div>
-                      <div style={{ fontSize: '11px', color: '#94a3b8', fontWeight: '600' }}>HBW (Halvvekt):</div>
-                      <div style={{ fontSize: '16px', fontWeight: '800', color: '#ffffff' }}>{bestSki.hbw ? `${bestSki.hbw} mm` : 'Ikke registrert'}</div>
-                    </div>
-                    <div>
-                      <div style={{ fontSize: '11px', color: '#94a3b8', fontWeight: '600' }}>FBW (Fullvekt):</div>
-                      <div style={{ fontSize: '16px', fontWeight: '800', color: '#ffffff' }}>{bestSki.fbw ? `${bestSki.fbw} mm` : 'Ikke registrert'}</div>
-                    </div>
-                    <div>
-                      <div style={{ fontSize: '11px', color: '#94a3b8', fontWeight: '600' }}>Slipestruktur:</div>
-                      <div style={{ fontSize: '16px', fontWeight: '800', color: '#ffffff' }}>{bestSki.grind || 'Standard'}</div>
-                    </div>
-                    <div>
-                      <div style={{ fontSize: '11px', color: '#94a3b8', fontWeight: '600' }}>Anbefalt binding (Move/Shift):</div>
-                      <div style={{ fontSize: '16px', fontWeight: '800', color: '#38bdf8' }}>{bestSki.bindingRecommendation}</div>
-                    </div>
+                  <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', marginTop: '10px', paddingTop: '8px', borderTop: '1px solid rgba(255, 255, 255, 0.1)', fontSize: '12px', color: '#cbd5e1' }}>
+                    <span>HBW: <strong style={{ color: '#fff' }}>{bestSki.hbw !== null && bestSki.hbw !== undefined && bestSki.hbw !== "" ? `${bestSki.hbw} mm` : 'Ikke målt'}</strong></span>
+                    <span>FBW: <strong style={{ color: '#fff' }}>{bestSki.fbw !== null && bestSki.fbw !== undefined && bestSki.fbw !== "" ? `${bestSki.fbw} mm` : 'Ikke målt'}</strong></span>
+                    <span>Binding: <strong style={{ color: '#38bdf8' }}>{bestSki.bindingRecommendation}</strong></span>
                   </div>
                 </div>
 
-                {/* HANDLINGSKNAPPER */}
-                <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                   <button
+                    type="button"
                     onClick={() => { setSelectedSkiId(bestSki.id); setView("detail"); }}
-                    style={{ background: '#0284c7', color: '#ffffff', border: 'none', padding: '12px 22px', borderRadius: '12px', fontWeight: '800', fontSize: '14px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px' }}
+                    style={{ flex: 1, minHeight: '44px', background: '#0284c7', color: '#ffffff', border: 'none', padding: '10px 16px', borderRadius: '12px', fontWeight: '800', fontSize: '14px', cursor: 'pointer' }}
                   >
-                    🔍 Se spennkurve & logg for {bestSki.brand} →
+                    Se detaljer & logg
                   </button>
                   <button
+                    type="button"
                     onClick={() => setView("park")}
-                    style={{ background: 'rgba(255, 255, 255, 0.12)', color: '#ffffff', border: '1px solid rgba(255, 255, 255, 0.2)', padding: '12px 18px', borderRadius: '12px', fontWeight: '700', fontSize: '14px', cursor: 'pointer' }}
+                    style={{ minHeight: '44px', background: 'rgba(255, 255, 255, 0.12)', color: '#ffffff', border: '1px solid rgba(255, 255, 255, 0.2)', padding: '10px 14px', borderRadius: '12px', fontWeight: '700', fontSize: '13px', cursor: 'pointer' }}
                   >
-                    🎿 Vis hele skiparken ({memberSkis.length} par)
+                    Alle ({memberSkis.length})
                   </button>
                 </div>
               </div>
-            ) : (
-              <div style={{ background: '#ffffff', borderRadius: '20px', padding: '30px', textAlign: 'center', border: '1px solid #e2e8f0' }}>
-                <div style={{ fontSize: '40px', marginBottom: '10px' }}>🎿</div>
-                <h3 style={{ margin: '0 0 8px 0' }}>Ingen ski funnet for {currentMember.name}</h3>
-                <p style={{ color: '#64748b', fontSize: '14px', marginBottom: '16px' }}>Legg til ski i parken for å få automatiske føreanbefalinger.</p>
-                <button onClick={() => setView("manual")} style={{ background: '#059669', color: '#fff', border: 'none', padding: '10px 18px', borderRadius: '10px', fontWeight: 'bold', cursor: 'pointer' }}>
-                  + Registrer ski nå
-                </button>
+            ) : null}
+
+            {/* RANGERING (KUN VED FLERE RELEVANTE PAR) */}
+            {isWeatherReady && hasMultipleCandidates && (
+              <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '18px', padding: '14px' }}>
+                <div style={{ fontSize: '15px', fontWeight: '800', marginBottom: '10px', color: '#0f172a' }}>
+                  Rangering ({rankedSkis.length} par)
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  {rankedSkis.map((ski, index) => {
+                    const isTop = index === 0;
+                    return (
+                      <button
+                        key={ski.id}
+                        type="button"
+                        onClick={() => { setSelectedSkiId(ski.id); setView("detail"); }}
+                        style={{ textAlign: 'left', width: '100%', minHeight: '56px', background: isTop ? '#f0fdf4' : '#f8fafc', border: isTop ? '1.5px solid #22c55e' : '1px solid #e2e8f0', borderRadius: '14px', padding: '10px 12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', cursor: 'pointer' }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
+                          <span style={{ width: '30px', height: '30px', borderRadius: '10px', background: isTop ? '#16a34a' : '#cbd5e1', color: isTop ? '#ffffff' : '#0f172a', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: '900', fontSize: '13px', flexShrink: 0 }}>
+                            {index + 1}
+                          </span>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontWeight: '800', fontSize: '14px', color: '#0f172a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {ski.skiNumber} {ski.brand} {ski.model}
+                            </div>
+                            <div style={{ fontSize: '11px', color: '#64748b', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {ski.type}{ski.grind ? ` • Slip ${ski.grind}` : ''}
+                            </div>
+                          </div>
+                        </div>
+                        {ski.matchScore !== null && (
+                          <span style={{ fontSize: '16px', fontWeight: '900', color: ski.matchScore >= 85 ? '#16a34a' : (ski.matchScore >= 70 ? '#0284c7' : '#ea580c'), flexShrink: 0 }}>
+                            {ski.matchScore}%
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             )}
 
-            {/* STILART-FILTER & RANGERING AV HELE STALLEN */}
-            <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '22px', padding: '22px', boxShadow: '0 4px 12px -2px rgba(15, 23, 42, 0.05)' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '14px', marginBottom: '18px' }}>
-                <div>
-                  <h3 style={{ margin: 0, fontSize: '19px', fontWeight: '800' }}>
-                    📊 Rangering av skiparken for {selectedSpot.name}
+            {/* SMØRING + INNGANG TIL MIN SMØREBOD */}
+            {isWeatherReady && weatherData && (
+              <div style={{ background: '#ffffff', border: '1.5px solid #bae6fd', borderRadius: '18px', padding: '16px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '12px' }}>
+                  <h3 style={{ margin: 0, fontSize: '16px', fontWeight: '800' }}>
+                    Smøring ({weatherData.temp > 0 ? '+' : ''}{weatherData.temp}°C)
                   </h3>
-                  <p style={{ margin: '3px 0 0 0', fontSize: '13px', color: '#64748b' }}>
-                    Alle dine skipar rangert etter match på temperatur ({weatherData ? `${weatherData.temp}°C` : '-'}) og løpervekt ({currentMember.weightKg} kg).
-                  </p>
-                </div>
-
-                <div style={{ display: 'flex', gap: '6px', background: '#f1f5f9', padding: '4px', borderRadius: '12px' }}>
-                  {[
-                    { id: "Alle", label: `Alle (${memberSkisWithScore.length})` },
-                    { id: "Klassisk", label: "🎿 Klassisk / Felleski" },
-                    { id: "Skate", label: "⚡ Skøyting" }
-                  ].map(tab => (
-                    <button
-                      key={tab.id}
-                      onClick={() => setRecommenderStyle(tab.id)}
-                      style={{ background: recommenderStyle === tab.id ? '#ffffff' : 'transparent', color: recommenderStyle === tab.id ? '#0284c7' : '#475569', border: 'none', padding: '7px 14px', borderRadius: '8px', fontSize: '13px', fontWeight: '700', cursor: 'pointer', boxShadow: recommenderStyle === tab.id ? '0 1px 3px rgba(0,0,0,0.1)' : 'none' }}
-                    >
-                      {tab.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* RANGERTE SKI-LISTE */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                {rankedSkis.map((ski, index) => {
-                  const isTop = index === 0;
-                  return (
-                    <div
-                      key={ski.id}
-                      style={{ background: isTop ? '#f0fdf4' : '#ffffff', border: isTop ? '2px solid #22c55e' : '1px solid #e2e8f0', borderRadius: '16px', padding: '16px 20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '14px' }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
-                        <div style={{ width: '40px', height: '40px', borderRadius: '12px', background: isTop ? '#16a34a' : (index === 1 ? '#64748b' : (index === 2 ? '#b45309' : '#e2e8f0')), color: '#ffffff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: '900', fontSize: '16px' }}>
-                          {index === 0 ? '🥇' : (index === 1 ? '🥈' : (index === 2 ? '🥉' : `${index + 1}`))}
-                        </div>
-                        <div>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                            <span style={{ fontWeight: '800', fontSize: '17px', color: '#0f172a' }}>{ski.brand} {ski.model}</span>
-                            <span style={{ fontSize: '12px', background: '#e2e8f0', color: '#334155', padding: '2px 8px', borderRadius: '6px', fontWeight: '700' }}>{ski.type}</span>
-                            <span style={{ fontSize: '12px', color: '#64748b', fontWeight: 'bold' }}>{ski.skiNumber}</span>
-                            {isTop && <span style={{ fontSize: '11px', background: '#dcfce7', color: '#15803d', padding: '2px 8px', borderRadius: '6px', fontWeight: '800' }}>BEST I DAG</span>}
-                          </div>
-                          <div style={{ fontSize: '13px', color: '#475569', marginTop: '3px' }}>
-                            {ski.lengthCm} cm • Optimalt: {ski.weightKgMin}–{ski.weightKgMax} kg • {ski.tempOptimalMin}°C til {ski.tempOptimalMax}°C
-                          </div>
-                          <div style={{ fontSize: '12px', color: isTop ? '#15803d' : '#64748b', marginTop: '2px', fontWeight: '600' }}>
-                            {ski.conditionSummary}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
-                        <div style={{ textAlign: 'right' }}>
-                          <div style={{ fontSize: '24px', fontWeight: '900', color: ski.matchScore >= 85 ? '#16a34a' : (ski.matchScore >= 70 ? '#0284c7' : '#ea580c') }}>
-                            {ski.matchScore}%
-                          </div>
-                          <div style={{ fontSize: '11px', color: '#64748b', fontWeight: '700' }}>
-                            {ski.isWeightMatch ? '✓ Vekt OK' : '⚠️ Vektavvik'}
-                          </div>
-                        </div>
-                        <button
-                          onClick={() => { setSelectedSkiId(ski.id); setView("detail"); }}
-                          style={{ background: '#f8fafc', border: '1px solid #cbd5e1', color: '#0284c7', padding: '9px 15px', borderRadius: '10px', fontSize: '13px', fontWeight: '700', cursor: 'pointer' }}
-                        >
-                          Se detaljer →
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* SMØRING & GLIDERTIPS FOR DET ANBEFALTE PARET */}
-            {weatherData && (
-              <div style={{ background: '#ffffff', border: '2px solid #0284c7', borderRadius: '22px', padding: '22px', boxShadow: '0 4px 12px rgba(2, 132, 199, 0.08)' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '14px' }}>
-                  <div>
-                    <h3 style={{ margin: 0, fontSize: '19px', fontWeight: '800' }}>
-                      🧪 Smøring & Glidertips for {bestSki?.brand} {bestSki?.model} ({selectedSpot.name}, {weatherData.temp > 0 ? '+' : ''}{weatherData.temp}°C)
-                    </h3>
-                    <div style={{ fontSize: '13px', color: '#64748b', marginTop: '2px' }}>
-                      Forhold: {weatherData.conditionText} • {weatherData.humidity}% fuktighet • {weatherData.windSpeed} m/s vind
-                    </div>
-                  </div>
                   <button
-                    onClick={() => setShowSpotModal(true)}
-                    style={{ background: '#f0f9ff', border: '1px solid #0284c7', color: '#0284c7', padding: '6px 12px', borderRadius: '8px', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer' }}
+                    type="button"
+                    onClick={() => openPreppFrom("recommender")}
+                    style={{ minHeight: '44px', background: '#f5f3ff', border: '1.5px solid #7c3aed', color: '#6d28d9', padding: '8px 14px', borderRadius: '12px', fontSize: '13px', fontWeight: '800', cursor: 'pointer', whiteSpace: 'nowrap' }}
                   >
-                    📍 Endre sted
+                    🧴 Min smørebod
                   </button>
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '16px' }}>
-                  <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '16px', padding: '16px' }}>
-                    <div style={{ fontSize: '12px', fontWeight: '800', color: '#166534', marginBottom: '6px' }}>🎿 FESTESMØRING / KLISTER</div>
-                    <div style={{ fontSize: '15px', fontWeight: '700', color: '#0f172a' }}>{waxAdvice.kick}</div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px' }}>
+                  <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '14px', padding: '12px' }}>
+                    <div style={{ fontSize: '11px', fontWeight: '800', color: '#166534', marginBottom: '4px' }}>FESTESMØRING / KLISTER</div>
+                    <div style={{ fontSize: '14px', fontWeight: '700', color: '#0f172a' }}>{waxAdvice.kick}</div>
                   </div>
-                  <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: '16px', padding: '16px' }}>
-                    <div style={{ fontSize: '12px', fontWeight: '800', color: '#1e40af', marginBottom: '6px' }}>⚡ GLIDER & RILL</div>
-                    <div style={{ fontSize: '15px', fontWeight: '700', color: '#0f172a' }}>{waxAdvice.glide}</div>
+                  <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: '14px', padding: '12px' }}>
+                    <div style={{ fontSize: '11px', fontWeight: '800', color: '#1e40af', marginBottom: '4px' }}>GLIDER & RILL</div>
+                    <div style={{ fontSize: '14px', fontWeight: '700', color: '#0f172a' }}>{waxAdvice.glide}</div>
                   </div>
                 </div>
               </div>
@@ -3770,114 +4813,307 @@ export default function Home() {
           </div>
         )}
 
-        {/* 2. SKIPARK VISNING (ALLE SKI) */}
+        {/* 2. MINE SKI */}
         {view === "park" && (
-          <div>
-            <div style={{ display: 'flex', gap: '10px', marginBottom: '16px', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between' }}>
-              <div style={{ display: 'flex', gap: '10px', flex: 1, minWidth: '260px' }}>
-                <input
-                  type="text"
-                  placeholder="🔍 Søk modell, tag..."
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  style={{ flex: 1, background: '#fff', border: '1px solid #cbd5e1', padding: '10px 14px', borderRadius: '10px' }}
-                />
-                <select value={sortBy} onChange={(e) => setSortBy(e.target.value)} style={{ background: '#fff', border: '1px solid #cbd5e1', padding: '10px 14px', borderRadius: '10px', fontWeight: 'bold' }}>
-                  <option value="number">Sorter: Par-nummer</option>
-                  <option value="match">Sorter: Dagens match (%)</option>
-                  <option value="km">Sorter: Flest km</option>
+          <div style={{ marginTop: '12px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            {memberSkis.length === 0 ? (
+              <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '18px', padding: '28px 20px', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '10px' }}>
+                <div style={{ fontSize: '34px' }}>🎿</div>
+                <h2 style={{ margin: 0, fontSize: '18px', fontWeight: '800', color: '#0f172a' }}>Skiparken er tom</h2>
+                <p style={{ margin: 0, fontSize: '13px', color: '#475569', maxWidth: '340px', lineHeight: 1.45 }}>
+                  Registrer et par via søk, skanning, Skiselector-bilde eller manuelt. Skiparken lagres lokalt i denne nettleseren for aktiv {user?.id === 'demo-user' ? 'demobruker' : 'konto'} (ingen skybackup).
+                </p>
+                <button
+                  type="button"
+                  onClick={() => { setSavedSkiConfirmation(null); setRegisterError(""); setRegisterMode("search"); setView("manual"); }}
+                  style={{ minHeight: '46px', background: '#059669', color: '#ffffff', border: 'none', padding: '12px 22px', borderRadius: '12px', fontWeight: '800', fontSize: '14px', cursor: 'pointer', marginTop: '4px' }}
+                >
+                  Registrer første skipar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowImportPassportModal(true)}
+                  style={{ minHeight: '44px', background: 'transparent', border: 'none', color: '#0284c7', fontSize: '13px', fontWeight: '700', cursor: 'pointer' }}
+                >
+                  Motta eller importer skikort
+                </button>
+              </div>
+            ) : (
+              <>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    onClick={() => { setSavedSkiConfirmation(null); setRegisterError(""); setRegisterMode("search"); setView("manual"); }}
+                    style={{ flex: '1 1 150px', minHeight: '44px', background: '#059669', color: '#ffffff', border: 'none', padding: '10px 16px', borderRadius: '12px', fontWeight: '800', fontSize: '14px', cursor: 'pointer' }}
+                  >
+                    + Registrer ski
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowImportPassportModal(true)}
+                    style={{ flex: '1 1 130px', minHeight: '44px', background: '#f0fdf4', border: '1.5px solid #059669', color: '#047857', padding: '10px 14px', borderRadius: '12px', fontWeight: '800', fontSize: '13px', cursor: 'pointer' }}
+                  >
+                    📥 Motta skikort
+                  </button>
+                </div>
+
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  <input
+                    type="text"
+                    placeholder="Søk modell, #, tag, slip..."
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    style={{ flex: '1 1 170px', minWidth: 0, minHeight: '44px', background: '#fff', border: '1px solid #cbd5e1', padding: '10px 12px', borderRadius: '12px', fontSize: '14px' }}
+                  />
+                  <select
+                    aria-label="Sorter ski"
+                    value={sortBy}
+                    onChange={(e) => setSortBy(e.target.value)}
+                    style={{ minHeight: '44px', background: '#fff', border: '1px solid #cbd5e1', padding: '10px 12px', borderRadius: '12px', fontWeight: '700', fontSize: '13px' }}
+                  >
+                    <option value="number">Par-nr</option>
+                    <option value="match">Match %</option>
+                    <option value="km">Flest km</option>
+                  </select>
+                </div>
+
+                {sortedSkis.length === 0 ? (
+                  <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '18px', padding: '24px', textAlign: 'center', color: '#64748b', fontSize: '14px' }}>
+                    Ingen ski matchet søket.
+                  </div>
+                ) : (
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '12px' }}>
+                {sortedSkis.map((ski) => (
+                  <div key={ski.id} style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '16px', padding: '14px', boxShadow: '0 2px 6px rgba(15,23,42,0.03)', minWidth: 0 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                          <span style={{ background: '#0f172a', color: '#38bdf8', padding: '2px 7px', borderRadius: '6px', fontWeight: '900', fontSize: '12px' }}>
+                            {ski.skiNumber || '#01'}
+                          </span>
+                          <span style={{ fontWeight: '800', fontSize: '16px', color: '#0f172a', overflowWrap: 'anywhere' }}>
+                            {ski.brand} {ski.model}
+                          </span>
+                        </div>
+                        <div style={{ marginTop: '4px', fontSize: '12px', color: '#64748b' }}>
+                          {ski.type}
+                          {ski.lengthCm ? ` • ${ski.lengthCm} cm` : ''}
+                          {ski.grind ? ` • Slip ${ski.grind}` : ''}
+                          {ski.tag ? ` • ${ski.tag}` : ''}
+                        </div>
+                      </div>
+
+                      {isWeatherReady && hasMultipleMemberSkis && ski.matchScore !== null && (
+                        <span style={{ background: ski.matchScore >= 85 ? '#dcfce7' : (ski.matchScore >= 70 ? '#e0f2fe' : '#fef3c7'), color: ski.matchScore >= 85 ? '#15803d' : (ski.matchScore >= 70 ? '#0369a1' : '#b45309'), padding: '4px 8px', borderRadius: '8px', fontWeight: '800', fontSize: '12px', flexShrink: 0 }}>
+                          {ski.matchScore}%
+                        </span>
+                      )}
+                    </div>
+
+                    {ski.notes && (
+                      <div style={{ fontSize: '12px', color: '#78350f', background: '#fffbeb', border: '1px solid #fde68a', padding: '6px 9px', borderRadius: '8px', marginTop: '8px', lineHeight: 1.35, overflow: 'hidden', textOverflow: 'ellipsis', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical' }}>
+                        {ski.notes}
+                      </div>
+                    )}
+
+                    <div style={{ display: 'flex', gap: '8px', marginTop: '10px', alignItems: 'center' }}>
+                      <button
+                        type="button"
+                        onClick={() => { setSelectedSkiId(ski.id); setView("detail"); }}
+                        style={{ flex: 1, minHeight: '44px', background: '#0284c7', border: 'none', padding: '8px 12px', borderRadius: '10px', color: '#ffffff', fontWeight: '700', fontSize: '13px', cursor: 'pointer' }}
+                      >
+                        Detaljer
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openPassportModal(ski)}
+                        style={{ minHeight: '44px', background: '#f5f3ff', border: '1px solid #ddd6fe', color: '#6d28d9', padding: '8px 12px', borderRadius: '10px', cursor: 'pointer', fontWeight: '700', fontSize: '13px', whiteSpace: 'nowrap' }}
+                        title="Del skikort / Overfør ski"
+                      >
+                        🔗 Del
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
+        {/* 3. HISTORIKK (TUR / TEST / PREPP / SLIP PER SKI) */}
+        {view === "history" && (
+          <div style={{ marginTop: '12px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '18px', padding: '14px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <h2 style={{ margin: 0, fontSize: '18px', fontWeight: '800' }}>Historikk</h2>
+                <select
+                  aria-label="Filtrer på ski"
+                  value={historySkiFilter}
+                  onChange={(e) => setHistorySkiFilter(e.target.value)}
+                  style={{ minHeight: '44px', maxWidth: '100%', background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '8px 10px', fontSize: '13px', fontWeight: '700' }}
+                >
+                  <option value="all">Alle ski ({memberSkis.length})</option>
+                  {memberSkis.map(s => (
+                    <option key={s.id} value={s.id}>{s.skiNumber || '#01'} {s.brand} {s.model}</option>
+                  ))}
                 </select>
               </div>
+              {historySkiFilter !== "all" && (
+                <button
+                  type="button"
+                  onClick={() => { setSelectedSkiId(historySkiFilter); setView("detail"); }}
+                  style={{ alignSelf: 'flex-start', minHeight: '44px', background: '#0284c7', color: '#fff', border: 'none', borderRadius: '10px', padding: '8px 14px', fontSize: '13px', fontWeight: '700', cursor: 'pointer' }}
+                >
+                  + Logg tur, prepp eller slip
+                </button>
+              )}
+            </div>
 
-              <div style={{ fontSize: '13px', color: '#64748b' }}>
-                Føre basert på: <strong style={{ color: '#0284c7' }}>{selectedSpot.name} ({weatherData ? `${weatherData.temp}°C` : '-'})</strong>
+            {combinedHistoryEntries.length === 0 ? (
+              <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '18px', padding: '24px', textAlign: 'center', color: '#64748b', fontSize: '14px' }}>
+                <div style={{ marginBottom: '12px' }}>Ingen loggførte turer, prepp eller slip ennå.</div>
+                {memberSkis.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setView("park")}
+                    style={{ minHeight: '44px', background: '#f1f5f9', border: '1px solid #cbd5e1', color: '#0f172a', borderRadius: '10px', padding: '8px 16px', fontWeight: '700', fontSize: '13px', cursor: 'pointer' }}
+                  >
+                    Åpne Mine ski for å logge
+                  </button>
+                )}
               </div>
-            </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))', gap: '18px' }}>
-              {sortedSkis.map((ski) => (
-                <div key={ski.id} style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '18px', padding: '18px', boxShadow: '0 2px 6px rgba(0,0,0,0.03)' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '10px' }}>
-                    <div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '4px' }}>
-                        <span style={{ background: '#0f172a', color: '#38bdf8', padding: '3px 8px', borderRadius: '6px', fontWeight: '900', fontSize: '13px', letterSpacing: '0.04em' }}>
-                          {ski.skiNumber || '#01'}
-                        </span>
-                        <span style={{ fontWeight: '800', fontSize: '17px', color: '#0f172a' }}>{ski.brand} {ski.model}</span>
-                        {ski.tag && (
-                          <span style={{ fontSize: '11px', background: '#eff6ff', color: '#1d4ed8', padding: '2px 6px', borderRadius: '4px', fontWeight: '700' }}>
-                            {ski.tag}
-                          </span>
-                        )}
-                      </div>
-                      <p style={{ margin: '3px 0 0 0', fontSize: '13px', color: '#64748b' }}>
-                        {ski.type} • {ski.lengthCm} cm • Slip: <strong style={{ color: '#0f172a' }}>{ski.grind || 'Standard'}</strong> • Vekt: {ski.weightKgMin}-{ski.weightKgMax} kg
-                      </p>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                {combinedHistoryEntries.map((item, idx) => (
+                  <button
+                    key={`${item.skiId}-${item.date}-${idx}`}
+                    type="button"
+                    onClick={() => { setSelectedSkiId(item.skiId); setView("detail"); }}
+                    style={{ textAlign: 'left', width: '100%', background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '14px', padding: '12px 14px', cursor: 'pointer', display: 'flex', flexDirection: 'column', gap: '4px' }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                      <span style={{ fontSize: '12px', fontWeight: '800', color: '#0f172a' }}>{item.skiLabel}</span>
+                      <span style={{ fontSize: '11px', color: '#64748b', fontWeight: '600' }}>{item.date}</span>
                     </div>
-
-                    {/* MATCH BADGE */}
-                    <div style={{ textAlign: 'right' }}>
-                      <span style={{ background: ski.matchScore >= 85 ? '#dcfce7' : (ski.matchScore >= 70 ? '#e0f2fe' : '#fef3c7'), color: ski.matchScore >= 85 ? '#15803d' : (ski.matchScore >= 70 ? '#0369a1' : '#b45309'), padding: '4px 8px', borderRadius: '8px', fontWeight: '800', fontSize: '12px', display: 'inline-block' }}>
-                        🎯 {ski.matchScore}%
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                      <span style={{ fontSize: '11px', fontWeight: '800', background: item.type === 'Slip' ? '#f1f5f9' : '#e0f2fe', color: item.type === 'Slip' ? '#334155' : '#0369a1', padding: '2px 7px', borderRadius: '6px' }}>
+                        {item.type}
                       </span>
+                      <span style={{ fontSize: '13px', color: '#0f172a', fontWeight: '600', overflowWrap: 'anywhere' }}>{item.title}</span>
                     </div>
-                  </div>
+                    {(item.airTempC !== undefined || item.snowTempC !== undefined) && (
+                      <div style={{ fontSize: '11px', color: '#64748b' }}>
+                        {item.airTempC !== undefined ? `Luft ${item.airTempC}°C` : ''}{item.airTempC !== undefined && item.snowTempC !== undefined ? ' / ' : ''}{item.snowTempC !== undefined ? `Snø ${item.snowTempC}°C` : ''}
+                      </div>
+                    )}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
-                  <div style={{ background: '#f8fafc', padding: '10px', borderRadius: '10px', fontSize: '13px', display: 'flex', justifyContent: 'space-between', marginTop: '8px' }}>
-                    <span>HBW: <strong>{ski.hbw ? `${ski.hbw} mm` : '-'}</strong></span>
-                    <span>FBW: <strong>{ski.fbw ? `${ski.fbw} mm` : '-'}</strong></span>
-                    <span>Optimal: <strong>{ski.tempOptimalMin}°C til {ski.tempOptimalMax}°C</strong></span>
-                  </div>
-
-                  {/* NOTAT / MERKNAD / SLIP */}
-                  {ski.notes && (
-                    <div style={{ fontSize: '12px', color: '#78350f', background: '#fffbeb', border: '1px solid #fde68a', padding: '6px 10px', borderRadius: '8px', marginTop: '8px', lineHeight: 1.4 }}>
-                      <strong>📝 Notat:</strong> {ski.notes}
+        {/* 4. PROFIL (LØPERE, STRAVA, MIN SMØREBOD, HJELP, LOGG UT) */}
+        {view === "profile" && (
+          <div style={{ marginTop: '12px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            <section style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '18px', padding: '16px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <h2 style={{ margin: 0, fontSize: '17px', fontWeight: '800' }}>Løpere</h2>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAddMemberError("");
+                    setNewMemberName("");
+                    setNewMemberWeight("");
+                    setShowAddMember(true);
+                  }}
+                  style={{ minHeight: '44px', background: '#059669', border: 'none', color: '#fff', borderRadius: '12px', padding: '8px 14px', fontSize: '13px', fontWeight: '800', cursor: 'pointer' }}
+                >
+                  + Legg til løper
+                </button>
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                {members.map(m => {
+                  const isActive = m.id === activeMemberId;
+                  return (
+                    <div
+                      key={m.id}
+                      style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', background: isActive ? '#f0f9ff' : '#f8fafc', border: isActive ? '1.5px solid #0284c7' : '1px solid #e2e8f0', borderRadius: '12px', padding: '6px 10px' }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          persistActiveMember(m.id);
+                          setSelectedSkiId(null);
+                          setHistorySkiFilter("all");
+                        }}
+                        style={{ flex: 1, minHeight: '44px', textAlign: 'left', background: 'transparent', border: 'none', padding: '4px 2px', cursor: 'pointer', fontSize: '14px', fontWeight: '800', color: isActive ? '#0369a1' : '#0f172a' }}
+                      >
+                        {isActive ? '✓ ' : ''}{m.name} • {m.weightKg} kg
+                      </button>
+                      {isActive && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nyVekt = prompt(`Juster vekt for ${m.name} (kg):`, m.weightKg);
+                            if (nyVekt) handleUpdateCurrentWeight(nyVekt);
+                          }}
+                          style={{ minHeight: '44px', background: '#ffffff', border: '1px solid #0284c7', color: '#0284c7', borderRadius: '10px', padding: '6px 12px', fontSize: '12px', fontWeight: '700', cursor: 'pointer', whiteSpace: 'nowrap' }}
+                        >
+                          ✎ Vekt
+                        </button>
+                      )}
                     </div>
-                  )}
+                  );
+                })}
+              </div>
+            </section>
 
-                  <div style={{ fontSize: '12px', color: ski.matchScore >= 85 ? '#15803d' : '#64748b', marginTop: '8px', background: '#f1f5f9', padding: '6px 10px', borderRadius: '8px' }}>
-                    {ski.conditionSummary || 'Standard føre'}
-                  </div>
-
-                  <div style={{ display: 'flex', gap: '8px', marginTop: '12px', alignItems: 'center' }}>
-                    <button
-                      onClick={() => { setSelectedSkiId(ski.id); setView("detail"); }}
-                      style={{ flex: 1, background: '#0284c7', border: 'none', padding: '9px', borderRadius: '10px', color: '#ffffff', fontWeight: '700', fontSize: '13px', cursor: 'pointer' }}
-                    >
-                      Vis kurve & logg →
-                    </button>
-                    <button
-                      onClick={() => openPassportModal(ski)}
-                      style={{ background: '#f5f3ff', border: '1px solid #ddd6fe', color: '#6d28d9', padding: '9px 12px', borderRadius: '10px', cursor: 'pointer', fontWeight: 'bold', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '4px' }}
-                      title="Del skikort for Finn.no / Overfør ski"
-                    >
-                      <span>🔗</span>
-                      <span>Del skikort</span>
-                    </button>
-                    <button
-                      onClick={() => setEditingSki(ski)}
-                      style={{ background: '#f1f5f9', border: '1px solid #cbd5e1', color: '#334155', padding: '9px 10px', borderRadius: '10px', cursor: 'pointer', fontWeight: 'bold', fontSize: '12px' }}
-                      title="Rediger opplysninger"
-                    >
-                      ✎
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
+            <section style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '18px', padding: '16px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              <h2 style={{ margin: '0 0 4px 0', fontSize: '17px', fontWeight: '800' }}>Verktøy og konto</h2>
+              <button
+                type="button"
+                onClick={() => openPreppFrom("profile")}
+                style={{ minHeight: '48px', width: '100%', textAlign: 'left', background: '#f5f3ff', border: '1px solid #ddd6fe', color: '#5b21b6', padding: '12px 14px', borderRadius: '12px', fontSize: '14px', fontWeight: '800', cursor: 'pointer' }}
+              >
+                🧴 Min smørebod
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowStravaModal(true)}
+                style={{ minHeight: '48px', width: '100%', textAlign: 'left', background: stravaConnected ? '#fff7ed' : '#f8fafc', border: '1px solid ' + (stravaConnected ? '#fdba74' : '#cbd5e1'), color: stravaConnected ? '#c2410c' : '#0f172a', padding: '12px 14px', borderRadius: '12px', fontSize: '14px', fontWeight: '800', cursor: 'pointer' }}
+              >
+                🚴 {stravaConnected ? (stravaAthlete?.firstname ? `Strava (${stravaAthlete.firstname})` : "Strava (Tilkoblet)") : "Koble Strava"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowHelpModal(true)}
+                style={{ minHeight: '48px', width: '100%', textAlign: 'left', background: '#eff6ff', border: '1px solid #bfdbfe', color: '#0369a1', padding: '12px 14px', borderRadius: '12px', fontSize: '14px', fontWeight: '800', cursor: 'pointer' }}
+              >
+                ℹ️ Hjelp & Q&A
+              </button>
+              <button
+                type="button"
+                onClick={handleLogout}
+                style={{ minHeight: '48px', width: '100%', textAlign: 'left', background: '#fef2f2', border: '1px solid #fecaca', color: '#b91c1c', padding: '12px 14px', borderRadius: '12px', fontSize: '14px', fontWeight: '800', cursor: 'pointer', marginTop: '4px' }}
+              >
+                Logg ut
+              </button>
+            </section>
           </div>
         )}
 
         {/* 2. DETALJVISNING */}
         {view === "detail" && activeSki && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', marginTop: '12px' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
-              <button onClick={() => setView("park")} style={{ background: '#fff', border: '1px solid #cbd5e1', padding: '8px 16px', borderRadius: '10px', fontWeight: '700', cursor: 'pointer' }}>
-                ← Tilbake
+              <button onClick={() => setView("park")} style={{ minHeight: '44px', background: '#fff', border: '1px solid #cbd5e1', padding: '8px 14px', borderRadius: '10px', fontWeight: '700', fontSize: '13px', cursor: 'pointer' }}>
+                ← Mine ski
               </button>
 
-              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
                 <input
                   type="file"
                   accept="image/*"
@@ -3887,25 +5123,32 @@ export default function Home() {
                 />
                 <button
                   onClick={() => detailSkiselectorFileInputRef.current?.click()}
-                  style={{ background: '#f0fdf4', border: '1.5px solid #059669', color: '#059669', padding: '8px 14px', borderRadius: '10px', fontWeight: '800', cursor: 'pointer' }}
+                  style={{ minHeight: '44px', background: '#f0fdf4', border: '1.5px solid #059669', color: '#059669', padding: '8px 12px', borderRadius: '10px', fontWeight: '800', fontSize: '12px', cursor: 'pointer' }}
                 >
-                  📊 Skiselector-bilde
+                  📊 Rapport
                 </button>
                 <button
                   onClick={() => startCameraScanner("detail")}
-                  style={{ background: '#eff6ff', border: '1.5px solid #0284c7', color: '#0284c7', padding: '8px 14px', borderRadius: '10px', fontWeight: '800', cursor: 'pointer' }}
+                  style={{ minHeight: '44px', background: '#eff6ff', border: '1.5px solid #0284c7', color: '#0284c7', padding: '8px 12px', borderRadius: '10px', fontWeight: '800', fontSize: '12px', cursor: 'pointer' }}
                 >
-                  📷 Skann QR/Etikett
+                  📷 Skann
                 </button>
                 <button
-                  onClick={() => setEditingSki(activeSki)}
-                  style={{ background: '#f1f5f9', border: '1.5px solid #cbd5e1', color: '#334155', padding: '8px 14px', borderRadius: '10px', fontWeight: '800', cursor: 'pointer' }}
+                  onClick={() => {
+                    setEditError("");
+                    setEditingSki({
+                      ...activeSki,
+                      goodOn: normalizeConditionMap(activeSki.goodOn),
+                      badOn: normalizeConditionMap(activeSki.badOn)
+                    });
+                  }}
+                  style={{ minHeight: '44px', background: '#f1f5f9', border: '1.5px solid #cbd5e1', color: '#334155', padding: '8px 12px', borderRadius: '10px', fontWeight: '800', fontSize: '12px', cursor: 'pointer' }}
                 >
-                  ✎ Rediger ski
+                  ✎ Rediger
                 </button>
                 <button
                   onClick={() => openPassportModal(activeSki)}
-                  style={{ background: '#f5f3ff', border: '1.5px solid #7c3aed', color: '#6d28d9', padding: '8px 14px', borderRadius: '10px', fontWeight: '800', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}
+                  style={{ minHeight: '44px', background: '#f5f3ff', border: '1.5px solid #7c3aed', color: '#6d28d9', padding: '8px 12px', borderRadius: '10px', fontWeight: '800', fontSize: '12px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}
                 >
                   <span>🔗</span>
                   <span>Del skikort</span>
@@ -3926,8 +5169,31 @@ export default function Home() {
                 )}
               </div>
               <p style={{ margin: 0, color: '#64748b', fontSize: '14px' }}>
-                {activeSki.type} • {activeSki.lengthCm} cm • Slip: <strong style={{ color: '#0f172a' }}>{activeSki.grind || 'Standard'}</strong> • Målt spenn for {activeSki.weightKgMin} - {activeSki.weightKgMax} kg
+                {activeSki.type} • {activeSki.lengthCm ? `${activeSki.lengthCm} cm` : 'Lengde ikke oppgitt'} • Slip: <strong style={{ color: '#0f172a' }}>{activeSki.grind || 'Ikke oppgitt'}</strong> • {hasMeasuredData(activeSki) ? `Målt spenn (vekt: ${formatRange(activeSki.weightKgMin, activeSki.weightKgMax, 'kg')})` : `Spenn ikke målt (vekt: ${formatRange(activeSki.weightKgMin, activeSki.weightKgMax, 'kg')})`} • Temp: {formatRange(activeSki.tempOptimalMin, activeSki.tempOptimalMax, '°C')}
               </p>
+
+              {/* BRA PÅ / DÅRLIG PÅ TAGGER */}
+              {(() => {
+                const gMap = normalizeConditionMap(activeSki.goodOn);
+                const bMap = normalizeConditionMap(activeSki.badOn);
+                const gList = CONDITION_GROUPS.flatMap(g => gMap[g.key].map(id => getConditionLabel(g.key, id)));
+                const bList = CONDITION_GROUPS.flatMap(g => bMap[g.key].map(id => getConditionLabel(g.key, id)));
+                if (gList.length === 0 && bList.length === 0) return null;
+                return (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginTop: '12px' }}>
+                    {gList.map((lbl, i) => (
+                      <span key={`dg-${i}`} style={{ fontSize: '11px', fontWeight: '700', background: '#dcfce7', color: '#166534', border: '1px solid #86efac', padding: '3px 8px', borderRadius: '8px' }}>
+                        ✓ Bra på: {lbl}
+                      </span>
+                    ))}
+                    {bList.map((lbl, i) => (
+                      <span key={`db-${i}`} style={{ fontSize: '11px', fontWeight: '700', background: '#fee2e2', color: '#991b1b', border: '1px solid #fca5a5', padding: '3px 8px', borderRadius: '8px' }}>
+                        ✕ Dårlig på: {lbl}
+                      </span>
+                    ))}
+                  </div>
+                );
+              })()}
             </div>
 
             {/* NOTATER / KOMMENTAR FRA EIER */}
@@ -3944,47 +5210,198 @@ export default function Home() {
             <div style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: '20px', padding: '24px' }}>
               <h3 style={{ margin: '0 0 10px 0' }}>Spennkurve</h3>
               <div style={{ background: '#f8fafc', padding: '20px', borderRadius: '16px' }}>
-                <svg viewBox="0 0 800 140" style={{ width: '100%', height: '140px' }}>
-                  <line x1="20" y1="110" x2="780" y2="110" stroke="#cbd5e1" strokeWidth="2.5" strokeDasharray="4" />
-                  {activeSki.hbw && <path d="M 60 108 Q 400 24 740 108" fill="none" stroke="#0284c7" strokeWidth="4" />}
-                  {activeSki.fbw && <path d="M 120 109 Q 400 82 680 109" fill="none" stroke="#ff5500" strokeWidth="3" />}
-                </svg>
+                {hasMeasuredData(activeSki) ? (
+                  <svg viewBox="0 0 800 140" style={{ width: '100%', height: '140px' }}>
+                    <line x1="20" y1="110" x2="780" y2="110" stroke="#cbd5e1" strokeWidth="2.5" strokeDasharray="4" />
+                    {activeSki.hbw !== null && activeSki.hbw !== undefined && activeSki.hbw !== "" && <path d="M 60 108 Q 400 24 740 108" fill="none" stroke="#0284c7" strokeWidth="4" />}
+                    {activeSki.fbw !== null && activeSki.fbw !== undefined && activeSki.fbw !== "" && <path d="M 120 109 Q 400 82 680 109" fill="none" stroke="#ff5500" strokeWidth="3" />}
+                  </svg>
+                ) : (
+                  <div style={{ textAlign: 'center', padding: '24px 12px', color: '#64748b', fontSize: '14px', fontWeight: '600' }}>
+                    Spenn ikke målt ennå. Last opp Skiselector-bilde eller fyll inn målinger under «Rediger ski».
+                  </div>
+                )}
 
-                <div style={{ display: 'flex', justifyContent: 'space-between', paddingTop: '16px', borderTop: '1px solid #e2e8f0', fontWeight: '700' }}>
-                  <div>HBW: <strong style={{ color: '#0284c7' }}>{activeSki.hbw ? `${activeSki.hbw} mm` : '-'}</strong></div>
-                  <div>FBW: <strong style={{ color: '#ff5500' }}>{activeSki.fbw ? `${activeSki.fbw} mm` : '-'}</strong></div>
-                  <div>Lomme: <strong style={{ color: '#059669' }}>+{activeSki.pocketFrontCm || 29}cm / -{activeSki.pocketRearCm || 26}cm</strong></div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px', paddingTop: '16px', borderTop: '1px solid #e2e8f0', fontWeight: '700', fontSize: '13px' }}>
+                  <div>HBW: <strong style={{ color: '#0284c7' }}>{activeSki.hbw !== null && activeSki.hbw !== undefined && activeSki.hbw !== "" ? `${activeSki.hbw} mm` : 'Ikke målt'}</strong></div>
+                  <div>FBW: <strong style={{ color: '#ff5500' }}>{activeSki.fbw !== null && activeSki.fbw !== undefined && activeSki.fbw !== "" ? `${activeSki.fbw} mm` : 'Ikke målt'}</strong></div>
+                  <div>Lomme: <strong style={{ color: '#059669' }}>{(activeSki.pocketFrontCm !== null && activeSki.pocketFrontCm !== undefined && activeSki.pocketFrontCm !== "") || (activeSki.pocketRearCm !== null && activeSki.pocketRearCm !== undefined && activeSki.pocketRearCm !== "") ? `${activeSki.pocketFrontCm ?? '-'} / ${activeSki.pocketRearCm ?? '-'} cm` : 'Ikke målt'}</strong></div>
                 </div>
               </div>
             </div>
 
-            {/* PREPP & LOGG */}
-            <div style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: '20px', padding: '24px' }}>
-              <h4 style={{ margin: '0 0 10px 0', fontSize: '16px', fontWeight: '800' }}>🔧 Vedlikeholds- og smørelogg</h4>
-              <div style={{ display: 'flex', gap: '8px', marginBottom: '14px' }}>
-                <input id="logInp" type="text" placeholder="F.eks Swix VP45 + Marathon" style={{ flex: 1, padding: '10px', borderRadius: '10px', border: '1px solid #cbd5e1' }} />
+            {/* SLIPHISTORIKK (DATERT) */}
+            <div style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: '20px', padding: '20px' }}>
+              <h4 style={{ margin: '0 0 10px 0', fontSize: '16px', fontWeight: '800' }}>⚙️ Slip per par (datert historikk)</h4>
+              <div style={{ display: 'flex', gap: '8px', marginBottom: '12px', flexWrap: 'wrap' }}>
+                <input
+                  type="date"
+                  value={grindDateInput}
+                  onChange={(e) => setGrindDateInput(e.target.value)}
+                  style={{ padding: '9px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '13px' }}
+                />
+                <input
+                  type="text"
+                  list="catalog-grinds-list"
+                  placeholder="Slipkode (f.eks. BSK 5 eller M61)"
+                  value={grindCodeInput}
+                  onChange={(e) => setGrindCodeInput(e.target.value)}
+                  style={{ flex: 1, minWidth: '150px', padding: '9px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '13px' }}
+                />
+                <datalist id="catalog-grinds-list">
+                  {preppItems.filter(p => p._cat === "grinds").map(g => (
+                    <option key={g.id} value={`${g.provider ? g.provider + ' ' : ''}${g.code || ''}`.trim()} />
+                  ))}
+                </datalist>
+                <input
+                  type="text"
+                  placeholder="Merknad (valgfritt)"
+                  value={grindNoteInput}
+                  onChange={(e) => setGrindNoteInput(e.target.value)}
+                  style={{ flex: 1, minWidth: '140px', padding: '9px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '13px' }}
+                />
                 <button
+                  type="button"
                   onClick={() => {
-                    const el = document.getElementById("logInp");
-                    if (el && el.value.trim()) {
-                      const updated = skis.map(s => s.id === activeSki.id ? {
-                        ...s,
-                        maintenanceLog: [{ date: new Date().toISOString().split("T")[0], title: el.value, type: "Logg" }, ...(s.maintenanceLog || [])]
-                      } : s);
-                      persistSkis(updated);
-                      el.value = "";
-                    }
+                    const code = grindCodeInput.trim();
+                    if (!code) return;
+                    const entry = { date: grindDateInput || new Date().toISOString().split("T")[0], code, note: grindNoteInput.trim() };
+                    const updated = skis.map(s => s.id === activeSki.id ? {
+                      ...s,
+                      grind: code,
+                      grindHistory: [entry, ...(Array.isArray(s.grindHistory) ? s.grindHistory : [])],
+                      maintenanceLog: [{ date: entry.date, title: `${code}${entry.note ? ' – ' + entry.note : ''}`, type: "Slip" }, ...(s.maintenanceLog || [])]
+                    } : s);
+                    persistSkis(updated);
+                    setGrindCodeInput("");
+                    setGrindNoteInput("");
                   }}
-                  style={{ background: '#0284c7', color: '#fff', border: 'none', padding: '10px 18px', borderRadius: '10px', fontWeight: 'bold', cursor: 'pointer' }}
+                  style={{ minHeight: '44px', background: '#0f172a', color: '#fff', border: 'none', padding: '9px 14px', borderRadius: '10px', fontWeight: '700', cursor: 'pointer', fontSize: '13px' }}
+                >
+                  + Legg til slip
+                </button>
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                {(Array.isArray(activeSki.grindHistory) ? activeSki.grindHistory : []).length === 0 ? (
+                  <div style={{ fontSize: '12px', color: '#64748b' }}>Ingen datert sliphistorikk ennå.</div>
+                ) : (activeSki.grindHistory || []).map((g, i) => (
+                  <div key={i} style={{ background: '#f8fafc', padding: '8px 12px', borderRadius: '8px', fontSize: '13px', display: 'flex', justifyContent: 'space-between', gap: '10px' }}>
+                    <span><strong>{g.code}</strong>{g.note ? ` – ${g.note}` : ''}</span>
+                    <span style={{ color: '#64748b', flexShrink: 0 }}>{g.date}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* PREPP & LOGG (SEPARATE TYPER: GLIDER/FESTE, HÅNDSTRUKTUR, ERFARING PER TUR) */}
+            <div style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: '20px', padding: '20px' }}>
+              <h4 style={{ margin: '0 0 10px 0', fontSize: '16px', fontWeight: '800' }}>🔧 Glider/feste, håndstruktur & erfaring per tur</h4>
+              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginBottom: '10px' }}>
+                {["Glider / Feste", "Håndstruktur", "Erfaring per tur"].map(t => (
+                  <button
+                    key={t}
+                    type="button"
+                    onClick={() => setLogEntryType(t)}
+                    style={{
+                      minHeight: '44px',
+                      background: logEntryType === t ? '#0284c7' : '#f1f5f9',
+                      color: logEntryType === t ? '#fff' : '#334155',
+                      border: 'none',
+                      borderRadius: '10px',
+                      padding: '8px 12px',
+                      fontSize: '12px',
+                      fontWeight: '700',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    {t}
+                  </button>
+                ))}
+              </div>
+
+              <div style={{ display: 'flex', gap: '8px', marginBottom: '8px', flexWrap: 'wrap' }}>
+                <input
+                  type="text"
+                  list="catalog-prepp-log-list"
+                  placeholder={logEntryType === "Håndstruktur" ? "F.eks. Swix T401 1mm rett" : logEntryType === "Erfaring per tur" ? "F.eks. God glid i løs nysnø, litt glatt oppover" : "F.eks. Swix VP45 + Marathon"}
+                  value={logEntryText}
+                  onChange={(e) => { setLogEntryText(e.target.value); setLogPreppSearch(e.target.value); }}
+                  style={{ flex: 1, minWidth: '180px', padding: '10px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '13px' }}
+                />
+                <datalist id="catalog-prepp-log-list">
+                  {preppItems
+                    .filter(p => logEntryType === "Håndstruktur" ? p._cat === "structures" : (p._cat === "gliders" || p._cat === "gripWaxes" || p._cat === "klisters" || p._cat === "gripTapes"))
+                    .slice(0, 80)
+                    .map(p => (
+                      <option key={p.id} value={`${p.brand ? p.brand + ' ' : ''}${p.name || ''}`.trim()} />
+                    ))}
+                </datalist>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  placeholder="Luft °C"
+                  value={logAirTemp}
+                  onChange={(e) => setLogAirTemp(e.target.value)}
+                  style={{ width: '78px', padding: '9px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '12px' }}
+                />
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  placeholder="Snø °C"
+                  value={logSnowTemp}
+                  onChange={(e) => setLogSnowTemp(e.target.value)}
+                  style={{ width: '78px', padding: '9px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '12px' }}
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!logEntryText.trim()) return;
+                    const air = parseOptionalNumber(logAirTemp);
+                    const snow = parseOptionalNumber(logSnowTemp);
+                    const newEntry = {
+                      date: new Date().toISOString().split("T")[0],
+                      title: logEntryText.trim(),
+                      type: logEntryType,
+                      ...(air !== null && !Number.isNaN(air) ? { airTempC: air } : {}),
+                      ...(snow !== null && !Number.isNaN(snow) ? { snowTempC: snow } : {})
+                    };
+                    const updated = skis.map(s => s.id === activeSki.id ? {
+                      ...s,
+                      maintenanceLog: [newEntry, ...(s.maintenanceLog || [])]
+                    } : s);
+                    persistSkis(updated);
+                    setLogEntryText("");
+                    setLogAirTemp("");
+                    setLogSnowTemp("");
+                    setLogPreppSearch("");
+                  }}
+                  style={{ minHeight: '44px', background: '#0284c7', color: '#fff', border: 'none', padding: '10px 16px', borderRadius: '10px', fontWeight: 'bold', cursor: 'pointer' }}
                 >
                   + Logg
                 </button>
               </div>
+              {logPreppSearch.trim().length >= 2 && (() => {
+                const matched = preppItems.find(p => `${p.brand || ''} ${p.name || ''}`.toLowerCase().trim() === logPreppSearch.toLowerCase().trim());
+                if (!matched) return null;
+                return (
+                  <div style={{ fontSize: '11px', color: '#475569', marginBottom: '10px' }}>
+                    Kataloginfo: {formatPreppTempBadge(matched)}
+                  </div>
+                );
+              })()}
               <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
                 {(activeSki.maintenanceLog || []).map((l, i) => (
-                  <div key={i} style={{ background: '#f8fafc', padding: '8px 12px', borderRadius: '8px', fontSize: '13px', display: 'flex', justifyContent: 'space-between' }}>
-                    <span style={{ fontWeight: '600' }}>{l.title}</span>
-                    <span style={{ color: '#64748b' }}>{l.date}</span>
+                  <div key={i} style={{ background: '#f8fafc', padding: '8px 12px', borderRadius: '8px', fontSize: '13px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                    <span>
+                      {l.type && <span style={{ fontSize: '10px', fontWeight: '800', background: '#e0f2fe', color: '#0369a1', padding: '2px 6px', borderRadius: '5px', marginRight: '6px' }}>{l.type}</span>}
+                      <span style={{ fontWeight: '600' }}>{l.title}</span>
+                      {(l.airTempC !== undefined || l.snowTempC !== undefined) && (
+                        <span style={{ fontSize: '11px', color: '#64748b', marginLeft: '6px' }}>
+                          {l.airTempC !== undefined ? `Luft ${l.airTempC}°C` : ''}{l.airTempC !== undefined && l.snowTempC !== undefined ? ' / ' : ''}{l.snowTempC !== undefined ? `Snø ${l.snowTempC}°C` : ''}
+                        </span>
+                      )}
+                    </span>
+                    <span style={{ color: '#64748b', flexShrink: 0 }}>{l.date}</span>
                   </div>
                 ))}
               </div>
@@ -3992,13 +5409,62 @@ export default function Home() {
           </div>
         )}
 
-        {/* 3. REGISTRER SKI */}
+        {/* 3. REGISTRER SKI (FORENKLET FOR MOBIL) */}
         {view === "manual" && (
-          <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '22px', padding: '30px', maxWidth: '720px', margin: '0 auto' }}>
-            <h2 style={{ fontSize: '22px', margin: '0 0 6px 0', fontWeight: '800' }}>➕ Registrer skipar</h2>
-            <p style={{ margin: '0 0 20px 0', fontSize: '14px', color: '#64748b' }}>
-              Velg fra databasen over racingmodeller nedenfor for lynrask autofylling, last opp en Skiselector-rapport, eller fyll ut manuelt:
-            </p>
+          <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '20px', padding: '16px', maxWidth: '680px', margin: '12px auto 0 auto' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', marginBottom: '12px', flexWrap: 'wrap' }}>
+              <h2 style={{ fontSize: '19px', margin: 0, fontWeight: '800' }}>Registrer skipar</h2>
+              <button
+                type="button"
+                onClick={() => setView("park")}
+                style={{ minHeight: '44px', background: '#f1f5f9', border: '1px solid #cbd5e1', color: '#334155', borderRadius: '10px', padding: '8px 12px', fontSize: '13px', fontWeight: '700', cursor: 'pointer' }}
+              >
+                Avbryt
+              </button>
+            </div>
+
+            {/* BEKREFTELSE ETTER LAGRING */}
+            {savedSkiConfirmation && (
+              <div style={{ background: '#f0fdf4', border: '1.5px solid #86efac', borderRadius: '16px', padding: '14px', marginBottom: '14px' }}>
+                <div style={{ fontWeight: '900', color: '#166534', fontSize: '15px', marginBottom: '4px' }}>
+                  ✓ Lagret: {savedSkiConfirmation.skiNumber} {savedSkiConfirmation.brand} {savedSkiConfirmation.model}
+                </div>
+                <div style={{ fontSize: '12px', color: '#15803d', marginBottom: '10px' }}>
+                  Skjemaet er nullstilt og klart til neste par.
+                </div>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSavedSkiConfirmation(null);
+                      setRegisterError("");
+                      setRegisterMode("search");
+                    }}
+                    style={{ minHeight: '44px', background: '#059669', color: '#fff', border: 'none', padding: '9px 14px', borderRadius: '10px', fontWeight: '800', fontSize: '13px', cursor: 'pointer' }}
+                  >
+                    + Legg til neste
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedSkiId(savedSkiConfirmation.id);
+                      setSavedSkiConfirmation(null);
+                      setView("detail");
+                    }}
+                    style={{ minHeight: '44px', background: '#ffffff', color: '#0284c7', border: '1px solid #0284c7', padding: '9px 14px', borderRadius: '10px', fontWeight: '700', fontSize: '13px', cursor: 'pointer' }}
+                  >
+                    Se skikort
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setSavedSkiConfirmation(null); setView("park"); }}
+                    style={{ minHeight: '44px', background: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', padding: '9px 14px', borderRadius: '10px', fontWeight: '700', fontSize: '13px', cursor: 'pointer' }}
+                  >
+                    Mine ski
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* SKJULT FIL-INPUT FOR SKISELECTOR */}
             <input
@@ -4009,340 +5475,356 @@ export default function Home() {
               onChange={handleScanSkiselectorForNewSki}
             />
 
-            {/* HURTIGMETODER: SKISELECTOR OG QR */}
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', marginBottom: '20px' }}>
+            {/* SAMLET INNGANGSRAD: SØK / SKANN / RAPPORT / MANUELT */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: '4px', background: '#f1f5f9', padding: '4px', borderRadius: '12px', marginBottom: '14px' }}>
               <button
                 type="button"
-                onClick={() => skiselectorFileInputRef.current?.click()}
-                style={{ border: '2px solid #0284c7', borderRadius: '14px', padding: '14px 16px', textAlign: 'center', cursor: 'pointer', background: '#eff6ff', color: '#0369a1', fontWeight: '800', fontSize: '13px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', boxShadow: '0 2px 6px rgba(2, 132, 199, 0.08)' }}
+                onClick={() => setRegisterMode("search")}
+                style={{ minHeight: '44px', background: registerMode === "search" ? '#ffffff' : 'transparent', color: registerMode === "search" ? '#0284c7' : '#475569', border: 'none', padding: '6px 4px', borderRadius: '9px', fontSize: '12px', fontWeight: '800', cursor: 'pointer', boxShadow: registerMode === "search" ? '0 1px 3px rgba(0,0,0,0.08)' : 'none', whiteSpace: 'nowrap' }}
               >
-                <span style={{ fontSize: '20px' }}>📊</span>
-                <span>Last opp Skiselector-rapport</span>
+                Søk
               </button>
-
               <button
                 type="button"
                 onClick={() => startCameraScanner("new")}
-                style={{ border: '1.5px solid #cbd5e1', borderRadius: '14px', padding: '14px 16px', textAlign: 'center', cursor: 'pointer', background: '#f8fafc', color: '#334155', fontWeight: '800', fontSize: '13px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}
+                style={{ minHeight: '44px', background: 'transparent', color: '#334155', border: 'none', padding: '6px 4px', borderRadius: '9px', fontSize: '12px', fontWeight: '800', cursor: 'pointer', whiteSpace: 'nowrap' }}
               >
-                <span style={{ fontSize: '20px' }}>📷</span>
-                <span>Skann QR / Strekkode med kamera</span>
+                Skann
+              </button>
+              <button
+                type="button"
+                onClick={() => skiselectorFileInputRef.current?.click()}
+                style={{ minHeight: '44px', background: 'transparent', color: '#334155', border: 'none', padding: '6px 4px', borderRadius: '9px', fontSize: '12px', fontWeight: '800', cursor: 'pointer', whiteSpace: 'nowrap' }}
+              >
+                Rapport
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setRegisterMode("manual");
+                  setTimeout(() => registerBrandInputRef.current?.focus(), 0);
+                }}
+                style={{ minHeight: '44px', background: registerMode === "manual" ? '#ffffff' : 'transparent', color: registerMode === "manual" ? '#0f172a' : '#475569', border: 'none', padding: '6px 4px', borderRadius: '9px', fontSize: '12px', fontWeight: '800', cursor: 'pointer', boxShadow: registerMode === "manual" ? '0 1px 3px rgba(0,0,0,0.08)' : 'none', whiteSpace: 'nowrap' }}
+              >
+                Manuelt
               </button>
             </div>
 
-            {/* RACING & HIGH-END MODELLDATABASE */}
-            <div style={{ background: '#f8fafc', border: '1.5px solid #cbd5e1', borderRadius: '18px', padding: '18px', marginBottom: '24px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '12px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <span style={{ fontSize: '20px' }}>🎿</span>
-                  <h3 style={{ margin: 0, fontSize: '16px', fontWeight: '900', color: '#0f172a' }}>
-                    Racingski-database ({RACING_PRESETS.length} toppmodeller)
-                  </h3>
-                </div>
-                <span style={{ fontSize: '12px', fontWeight: '700', color: '#64748b', background: '#ffffff', border: '1px solid #e2e8f0', padding: '3px 8px', borderRadius: '8px' }}>
-                  1-klikks forvalg
-                </span>
-              </div>
+            {/* MODELLVELGER: 258 SKI FRA /skis.json (Modell → Variant → Bekreft) */}
+            {registerMode === "search" && (
+              <SkiCatalogPicker
+                catalog={skisCatalog}
+                loading={skisCatalogLoading}
+                error={skisCatalogError}
+                onConfirmVariant={handleConfirmCatalogVariant}
+                onSwitchToManual={() => {
+                  setRegisterMode("manual");
+                  setTimeout(() => registerBrandInputRef.current?.focus(), 0);
+                }}
+              />
+            )}
 
-              <p style={{ margin: '0 0 12px 0', fontSize: '13px', color: '#64748b' }}>
-                Velg merke og modell for å fylle inn fabrikkspesifikasjoner, spenntype, slipestruktur og typiske Skiselector-måledata automatisk:
-              </p>
-
-              {/* MERKE-FILTER KNAPPER */}
-              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginBottom: '10px' }}>
-                {["Alle", "Fischer", "Madshus", "Atomic", "Rossignol", "Salomon", "Kästle"].map((b) => {
-                  const isSelected = presetBrandFilter.toLowerCase() === b.toLowerCase();
-                  const count = b === "Alle" ? RACING_PRESETS.length : RACING_PRESETS.filter(p => p.brand.toLowerCase() === b.toLowerCase()).length;
-                  return (
-                    <button
-                      key={b}
-                      type="button"
-                      onClick={() => setPresetBrandFilter(b)}
-                      style={{
-                        background: isSelected ? '#0284c7' : '#ffffff',
-                        color: isSelected ? '#ffffff' : '#334155',
-                        border: isSelected ? '1.5px solid #0284c7' : '1px solid #cbd5e1',
-                        padding: '6px 12px',
-                        borderRadius: '10px',
-                        fontSize: '12px',
-                        fontWeight: '800',
-                        cursor: 'pointer',
-                        transition: 'all 0.15s ease'
-                      }}
-                    >
-                      {b} <span style={{ opacity: isSelected ? 0.9 : 0.6, fontSize: '11px', fontWeight: 'normal' }}>({count})</span>
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* STILART & SØK */}
-              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center', marginBottom: '12px' }}>
-                <div style={{ display: 'flex', gap: '4px' }}>
-                  {[
-                    { id: "Alle", label: "Alle stilarter" },
-                    { id: "Klassisk", label: "🎿 Klassisk" },
-                    { id: "Skate", label: "⚡ Skate" },
-                    { id: "Felleski", label: "🌿 Felleski" }
-                  ].map((t) => (
-                    <button
-                      key={t.id}
-                      type="button"
-                      onClick={() => setPresetTypeFilter(t.id)}
-                      style={{
-                        background: presetTypeFilter === t.id ? '#0f172a' : '#f1f5f9',
-                        color: presetTypeFilter === t.id ? '#ffffff' : '#475569',
-                        border: 'none',
-                        padding: '4px 8px',
-                        borderRadius: '6px',
-                        fontSize: '11px',
-                        fontWeight: '700',
-                        cursor: 'pointer'
-                      }}
-                    >
-                      {t.label}
-                    </button>
-                  ))}
-                </div>
-
-                <div style={{ flex: 1, minWidth: '160px' }}>
-                  <input
-                    type="text"
-                    placeholder="🔍 Søk modell, slip (P5-1, CW1, M61, AM6...), kammer..."
-                    value={presetSearch}
-                    onChange={(e) => setPresetSearch(e.target.value)}
-                    style={{
-                      width: '100%',
-                      background: '#ffffff',
-                      border: '1px solid #cbd5e1',
-                      borderRadius: '8px',
-                      padding: '6px 10px',
-                      fontSize: '12px',
-                      boxSizing: 'border-box'
-                    }}
-                  />
-                </div>
-              </div>
-
-              {/* LISTE / GRID OVER MODELLER */}
-              <div style={{ maxHeight: '240px', overflowY: 'auto', display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '8px', paddingRight: '4px' }}>
-                {RACING_PRESETS
-                  .filter(p => {
-                    const matchesBrand = presetBrandFilter === "Alle" || p.brand.toLowerCase() === presetBrandFilter.toLowerCase();
-                    const matchesType = presetTypeFilter === "Alle" || p.type === presetTypeFilter;
-                    const q = presetSearch.toLowerCase().trim();
-                    const matchesSearch = !q ||
-                      p.brand.toLowerCase().includes(q) ||
-                      p.model.toLowerCase().includes(q) ||
-                      (p.grind && p.grind.toLowerCase().includes(q)) ||
-                      (p.camber && p.camber.toLowerCase().includes(q)) ||
-                      (p.notes && p.notes.toLowerCase().includes(q));
-                    return matchesBrand && matchesType && matchesSearch;
-                  })
-                  .map((p, idx) => (
-                    <div
-                      key={idx}
-                      style={{
-                        background: '#ffffff',
-                        border: '1px solid #e2e8f0',
-                        borderRadius: '10px',
-                        padding: '10px 12px',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        justifyContent: 'space-between',
-                        gap: '6px',
-                        transition: 'box-shadow 0.15s ease'
-                      }}
-                    >
-                      <div>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '6px', marginBottom: '4px' }}>
-                          <div>
-                            <span style={{ fontSize: '10px', fontWeight: '900', color: '#0284c7', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                              {p.brand}
-                            </span>
-                            <div style={{ fontSize: '13px', fontWeight: '800', color: '#0f172a' }}>
-                              {p.model}
-                            </div>
-                          </div>
-                          <span style={{
-                            background: p.type === "Skate" ? '#e0e7ff' : p.type === "Felleski" ? '#dcfce7' : '#fef3c7',
-                            color: p.type === "Skate" ? '#3730a3' : p.type === "Felleski" ? '#166534' : '#92400e',
-                            fontSize: '10px',
-                            fontWeight: '800',
-                            padding: '2px 6px',
-                            borderRadius: '6px',
-                            whiteSpace: 'nowrap'
-                          }}>
-                            {p.type}
-                          </span>
-                        </div>
-
-                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', fontSize: '11px', color: '#475569', marginBottom: '4px' }}>
-                          <span style={{ background: '#f1f5f9', padding: '1px 5px', borderRadius: '4px', fontWeight: '600' }}>
-                            📏 {p.lengthCm} cm
-                          </span>
-                          <span style={{ background: '#f1f5f9', padding: '1px 5px', borderRadius: '4px', fontWeight: '600' }}>
-                            ⚖️ {p.minW}-{p.maxW} kg
-                          </span>
-                          {p.grind && (
-                            <span style={{ background: '#ecfdf5', color: '#065f46', padding: '1px 5px', borderRadius: '4px', fontWeight: '700' }}>
-                              Slip: {p.grind}
-                            </span>
-                          )}
-                          {p.camber && (
-                            <span style={{ background: '#f8fafc', border: '1px solid #e2e8f0', padding: '1px 5px', borderRadius: '4px' }}>
-                              {p.camber}
-                            </span>
-                          )}
-                        </div>
-
-                        {p.notes && (
-                          <div style={{ fontSize: '11px', color: '#64748b', lineHeight: 1.3, marginBottom: '6px' }}>
-                            {p.notes}
-                          </div>
-                        )}
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => handleApplyPreset(p)}
-                        style={{
-                          background: '#f0f9ff',
-                          border: '1px solid #bae6fd',
-                          color: '#0369a1',
-                          padding: '6px 10px',
-                          borderRadius: '8px',
-                          fontSize: '12px',
-                          fontWeight: '800',
-                          cursor: 'pointer',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          gap: '4px'
-                        }}
-                      >
-                        <span>⚡</span>
-                        <span>Velg forvalg</span>
-                      </button>
-                    </div>
-                  ))}
-              </div>
-            </div>
-
+            {registerMode === "manual" && (
             <form onSubmit={(e) => {
               e.preventDefault();
+              setRegisterError("");
+
+              const validationError = validateSkiInput(newSkiData, skis, activeMemberId);
+              if (validationError) {
+                setRegisterError(validationError);
+                return;
+              }
+
+              const rawNum = normalizeHashToken(newSkiData.skiNumber);
+              const rawTag = normalizeHashToken(newSkiData.tag);
+              const nextNum = getNextSkiNumber(skis.filter(s => s.memberId === activeMemberId));
+
               handleAddSki({
                 id: "ski-" + Date.now(),
                 isDemo: false,
                 memberId: activeMemberId,
-                skiNumber: newSkiData.skiNumber.trim() || `#${skis.length + 1}`,
-                tag: newSkiData.tag.trim().startsWith("#") ? newSkiData.tag.trim() : `#${newSkiData.tag.trim()}`,
-                brand: newSkiData.brand,
-                model: newSkiData.model || "Modell",
+                skiNumber: rawNum || nextNum,
+                tag: rawTag,
+                brand: String(newSkiData.brand || "").trim(),
+                model: String(newSkiData.model || "").trim(),
                 type: newSkiData.type,
-                camberType: newSkiData.camberType || "Universal",
-                lengthCm: parseInt(newSkiData.lengthCm) || 195,
-                weightKgMin: parseFloat(newSkiData.weightKgMin) || 53,
-                weightKgMax: parseFloat(newSkiData.weightKgMax) || 57,
-                tempOptimalMin: -10,
-                tempOptimalMax: -2,
-                bindingShift: "0",
-                grind: newSkiData.grind || "Standard",
-                hbw: newSkiData.hbw ? parseFloat(newSkiData.hbw) : null,
-                fbw: newSkiData.fbw ? parseFloat(newSkiData.fbw) : null,
-                pocketFrontCm: newSkiData.pocketFrontCm ? parseFloat(newSkiData.pocketFrontCm) : null,
-                pocketRearCm: newSkiData.pocketRearCm ? parseFloat(newSkiData.pocketRearCm) : null,
+                camberType: String(newSkiData.camberType || "").trim(),
+                lengthCm: parseOptionalNumber(newSkiData.lengthCm),
+                weightKgMin: parseOptionalNumber(newSkiData.weightKgMin),
+                weightKgMax: parseOptionalNumber(newSkiData.weightKgMax),
+                tempOptimalMin: parseOptionalNumber(newSkiData.tempOptimalMin),
+                tempOptimalMax: parseOptionalNumber(newSkiData.tempOptimalMax),
+                bindingShift: "",
+                grind: String(newSkiData.grind || "").trim(),
+                grindHistory: [],
+                catalogId: newSkiData.catalogId || null,
+                catalogSku: newSkiData.catalogSku || null,
+                catalogBarcode: newSkiData.catalogBarcode || null,
+                hbw: parseOptionalNumber(newSkiData.hbw),
+                fbw: parseOptionalNumber(newSkiData.fbw),
+                pocketFrontCm: parseOptionalNumber(newSkiData.pocketFrontCm),
+                pocketRearCm: parseOptionalNumber(newSkiData.pocketRearCm),
+                goodOn: normalizeConditionMap(newSkiData.goodOn),
+                badOn: normalizeConditionMap(newSkiData.badOn),
                 stravaKm: 0,
-                notes: newSkiData.notes,
+                notes: String(newSkiData.notes || "").trim(),
                 maintenanceLog: []
-              });
-            }} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+              }, { stayOnRegister: true });
+            }} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
 
-              {/* PAR-NUMMER & MERKE / MODELL */}
-              <div style={{ display: 'grid', gridTemplateColumns: '120px 1fr 1fr', gap: '12px' }}>
+              {registerError && (
+                <div style={{ background: '#fef2f2', border: '1px solid #fecaca', color: '#b91c1c', padding: '10px 12px', borderRadius: '10px', fontSize: '13px', fontWeight: '700' }}>
+                  {registerError}
+                </div>
+              )}
+
+              {/* HOVEDFELTER */}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '10px' }}>
                 <div>
-                  <label style={{ fontSize: '12px', fontWeight: '800', color: '#0f172a' }}>Par-nummer</label>
+                  <label style={{ fontSize: '12px', fontWeight: '800', color: '#0f172a', display: 'block', marginBottom: '4px' }}>Merke *</label>
                   <input
-                    placeholder="#03"
-                    value={newSkiData.skiNumber}
-                    onChange={(e) => setNewSkiData({ ...newSkiData, skiNumber: e.target.value })}
-                    style={{ width: '100%', border: '2px solid #0284c7', padding: '10px', borderRadius: '10px', boxSizing: 'border-box', fontWeight: '800' }}
+                    ref={registerBrandInputRef}
+                    value={newSkiData.brand}
+                    onChange={(e) => { setNewSkiData({ ...newSkiData, brand: e.target.value }); if (registerError) setRegisterError(""); }}
+                    required
+                    placeholder="F.eks. Fischer"
+                    style={{ width: '100%', border: '1.5px solid #cbd5e1', padding: '11px', borderRadius: '10px', boxSizing: 'border-box', fontSize: '15px' }}
                   />
                 </div>
                 <div>
-                  <label style={{ fontSize: '12px', fontWeight: '700' }}>Merke</label>
-                  <input value={newSkiData.brand} onChange={(e) => setNewSkiData({ ...newSkiData, brand: e.target.value })} required style={{ width: '100%', border: '1.5px solid #cbd5e1', padding: '10px', borderRadius: '10px', boxSizing: 'border-box' }} />
-                </div>
-                <div>
-                  <label style={{ fontSize: '12px', fontWeight: '700' }}>Modell</label>
-                  <input value={newSkiData.model} onChange={(e) => setNewSkiData({ ...newSkiData, model: e.target.value })} required style={{ width: '100%', border: '1.5px solid #cbd5e1', padding: '10px', borderRadius: '10px', boxSizing: 'border-box' }} />
+                  <label style={{ fontSize: '12px', fontWeight: '800', color: '#0f172a', display: 'block', marginBottom: '4px' }}>Modell *</label>
+                  <input
+                    value={newSkiData.model}
+                    onChange={(e) => { setNewSkiData({ ...newSkiData, model: e.target.value }); if (registerError) setRegisterError(""); }}
+                    required
+                    placeholder="F.eks. Speedmax 3D"
+                    style={{ width: '100%', border: '1.5px solid #cbd5e1', padding: '11px', borderRadius: '10px', boxSizing: 'border-box', fontSize: '15px' }}
+                  />
                 </div>
               </div>
 
-              {/* STILART, LENGDE, TAG, SLIP */}
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: '10px' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: '10px' }}>
                 <div>
-                  <label style={{ fontSize: '12px', fontWeight: '700' }}>Stilart</label>
-                  <select value={newSkiData.type} onChange={(e) => setNewSkiData({ ...newSkiData, type: e.target.value })} style={{ width: '100%', border: '1.5px solid #cbd5e1', padding: '10px', borderRadius: '10px' }}>
+                  <label style={{ fontSize: '12px', fontWeight: '700', display: 'block', marginBottom: '4px' }}>Stilart</label>
+                  <select
+                    value={newSkiData.type}
+                    onChange={(e) => setNewSkiData({ ...newSkiData, type: e.target.value })}
+                    style={{ width: '100%', border: '1.5px solid #cbd5e1', padding: '11px', borderRadius: '10px', fontSize: '14px', boxSizing: 'border-box', background: '#fff' }}
+                  >
                     <option>Klassisk</option>
                     <option>Skate</option>
                     <option>Felleski</option>
                   </select>
                 </div>
                 <div>
-                  <label style={{ fontSize: '12px', fontWeight: '700' }}>Lengde (cm)</label>
-                  <input type="number" value={newSkiData.lengthCm} onChange={(e) => setNewSkiData({ ...newSkiData, lengthCm: e.target.value })} style={{ width: '100%', border: '1.5px solid #cbd5e1', padding: '10px', borderRadius: '10px', boxSizing: 'border-box' }} />
+                  <label style={{ fontSize: '12px', fontWeight: '800', color: '#0f172a', display: 'block', marginBottom: '4px' }}>Par-nummer</label>
+                  <input
+                    placeholder={getNextSkiNumber(skis.filter(s => s.memberId === activeMemberId))}
+                    value={newSkiData.skiNumber}
+                    onChange={(e) => { setNewSkiData({ ...newSkiData, skiNumber: e.target.value }); if (registerError) setRegisterError(""); }}
+                    style={{ width: '100%', border: '1.5px solid #0284c7', padding: '11px', borderRadius: '10px', boxSizing: 'border-box', fontWeight: '800', fontSize: '14px' }}
+                  />
                 </div>
                 <div>
-                  <label style={{ fontSize: '12px', fontWeight: '700' }}>Strava #tag</label>
-                  <input value={newSkiData.tag} onChange={(e) => setNewSkiData({ ...newSkiData, tag: e.target.value })} style={{ width: '100%', border: '1.5px solid #cbd5e1', padding: '10px', borderRadius: '10px', boxSizing: 'border-box' }} />
-                </div>
-                <div>
-                  <label style={{ fontSize: '12px', fontWeight: '700' }}>Slip / Struktur</label>
-                  <input placeholder="F.eks. M61" value={newSkiData.grind} onChange={(e) => setNewSkiData({ ...newSkiData, grind: e.target.value })} style={{ width: '100%', border: '1.5px solid #cbd5e1', padding: '10px', borderRadius: '10px', boxSizing: 'border-box' }} />
+                  <label style={{ fontSize: '12px', fontWeight: '700', display: 'block', marginBottom: '4px' }}>Strava #tag (valgfritt)</label>
+                  <input
+                    placeholder="F.eks. #speedmax"
+                    value={newSkiData.tag}
+                    onChange={(e) => { setNewSkiData({ ...newSkiData, tag: e.target.value }); if (registerError) setRegisterError(""); }}
+                    style={{ width: '100%', border: '1.5px solid #cbd5e1', padding: '11px', borderRadius: '10px', boxSizing: 'border-box', fontSize: '14px' }}
+                  />
                 </div>
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
-                <div>
-                  <label style={{ fontSize: '12px', fontWeight: '700' }}>Min Vekt (kg)</label>
-                  <input value={newSkiData.weightKgMin} onChange={(e) => setNewSkiData({ ...newSkiData, weightKgMin: e.target.value })} style={{ width: '100%', border: '1.5px solid #cbd5e1', padding: '10px', borderRadius: '10px', boxSizing: 'border-box' }} />
+              {/* BRA PÅ / DÅRLIG PÅ (VALGFRITT) */}
+              <details style={{ background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '14px', padding: '12px' }}>
+                <summary style={{ cursor: 'pointer', fontSize: '13px', fontWeight: '800', color: '#0f172a' }}>
+                  Bra på / Dårlig på (valgfritt førevalg)
+                </summary>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '12px' }}>
+                  <ConditionChipEditor
+                    title="Bra på"
+                    accentColor="#166534"
+                    bgActive="#dcfce7"
+                    borderActive="#22c55e"
+                    textActive="#14532d"
+                    value={newSkiData.goodOn}
+                    oppositeValue={newSkiData.badOn}
+                    onChange={(nextGood, nextBad) => setNewSkiData({ ...newSkiData, goodOn: nextGood, badOn: nextBad })}
+                  />
+                  <ConditionChipEditor
+                    title="Dårlig på"
+                    accentColor="#991b1b"
+                    bgActive="#fee2e2"
+                    borderActive="#ef4444"
+                    textActive="#7f1d1d"
+                    value={newSkiData.badOn}
+                    oppositeValue={newSkiData.goodOn}
+                    onChange={(nextBad, nextGood) => setNewSkiData({ ...newSkiData, badOn: nextBad, goodOn: nextGood })}
+                  />
                 </div>
-                <div>
-                  <label style={{ fontSize: '12px', fontWeight: '700' }}>Maks Vekt (kg)</label>
-                  <input value={newSkiData.weightKgMax} onChange={(e) => setNewSkiData({ ...newSkiData, weightKgMax: e.target.value })} style={{ width: '100%', border: '1.5px solid #cbd5e1', padding: '10px', borderRadius: '10px', boxSizing: 'border-box' }} />
-                </div>
-              </div>
+              </details>
 
-              <div style={{ background: '#f8fafc', padding: '12px', borderRadius: '12px', border: '1px solid #e2e8f0', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
-                <div>
-                  <label style={{ fontSize: '11px', fontWeight: '700', color: '#0284c7' }}>HBW (Halvvekt mm)</label>
-                  <input value={newSkiData.hbw} onChange={(e) => setNewSkiData({ ...newSkiData, hbw: e.target.value })} style={{ width: '100%', border: '1px solid #cbd5e1', padding: '6px', borderRadius: '6px', boxSizing: 'border-box' }} />
+              {/* AVANSERT (VALGFRITT): LENGDE OG TEKNISKE MÅLINGER */}
+              <details style={{ background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '14px', padding: '12px' }}>
+                <summary style={{ cursor: 'pointer', fontSize: '13px', fontWeight: '800', color: '#0f172a' }}>
+                  Avansert (valgfritt): Lengde, slip, vekt, temp og Skiselector
+                </summary>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginTop: '12px' }}>
+                  <div style={{ fontSize: '11px', color: '#64748b' }}>
+                    La feltene stå tomme dersom skien ikke er målt. Tomme felt vises som «Ikke målt» / «Ikke oppgitt».
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: '10px' }}>
+                    <div>
+                      <label style={{ fontSize: '12px', fontWeight: '700', display: 'block', marginBottom: '4px' }}>Lengde (cm)</label>
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        placeholder="Ikke oppgitt"
+                        value={newSkiData.lengthCm}
+                        onChange={(e) => setNewSkiData({ ...newSkiData, lengthCm: e.target.value })}
+                        style={{ width: '100%', border: '1px solid #cbd5e1', padding: '10px', borderRadius: '10px', boxSizing: 'border-box' }}
+                      />
+                    </div>
+                    <div>
+                      <label style={{ fontSize: '12px', fontWeight: '700', display: 'block', marginBottom: '4px' }}>Slip / Struktur</label>
+                      <input
+                        placeholder="F.eks. M61"
+                        value={newSkiData.grind}
+                        onChange={(e) => setNewSkiData({ ...newSkiData, grind: e.target.value })}
+                        style={{ width: '100%', border: '1px solid #cbd5e1', padding: '10px', borderRadius: '10px', boxSizing: 'border-box' }}
+                      />
+                    </div>
+                    <div>
+                      <label style={{ fontSize: '12px', fontWeight: '700', display: 'block', marginBottom: '4px' }}>Kammerprofil</label>
+                      <input
+                        placeholder="F.eks. Cold / Plus"
+                        value={newSkiData.camberType}
+                        onChange={(e) => setNewSkiData({ ...newSkiData, camberType: e.target.value })}
+                        style={{ width: '100%', border: '1px solid #cbd5e1', padding: '10px', borderRadius: '10px', boxSizing: 'border-box' }}
+                      />
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: '10px' }}>
+                    <div>
+                      <label style={{ fontSize: '12px', fontWeight: '700', display: 'block', marginBottom: '4px' }}>Min vekt (kg)</label>
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        placeholder="Ikke oppgitt"
+                        value={newSkiData.weightKgMin}
+                        onChange={(e) => setNewSkiData({ ...newSkiData, weightKgMin: e.target.value })}
+                        style={{ width: '100%', border: '1px solid #cbd5e1', padding: '10px', borderRadius: '10px', boxSizing: 'border-box' }}
+                      />
+                    </div>
+                    <div>
+                      <label style={{ fontSize: '12px', fontWeight: '700', display: 'block', marginBottom: '4px' }}>Maks vekt (kg)</label>
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        placeholder="Ikke oppgitt"
+                        value={newSkiData.weightKgMax}
+                        onChange={(e) => setNewSkiData({ ...newSkiData, weightKgMax: e.target.value })}
+                        style={{ width: '100%', border: '1px solid #cbd5e1', padding: '10px', borderRadius: '10px', boxSizing: 'border-box' }}
+                      />
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: '10px' }}>
+                    <div>
+                      <label style={{ fontSize: '12px', fontWeight: '700', display: 'block', marginBottom: '4px' }}>Optimal min temp (°C)</label>
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        placeholder="F.eks. -12"
+                        value={newSkiData.tempOptimalMin}
+                        onChange={(e) => setNewSkiData({ ...newSkiData, tempOptimalMin: e.target.value })}
+                        style={{ width: '100%', border: '1px solid #cbd5e1', padding: '10px', borderRadius: '10px', boxSizing: 'border-box' }}
+                      />
+                    </div>
+                    <div>
+                      <label style={{ fontSize: '12px', fontWeight: '700', display: 'block', marginBottom: '4px' }}>Optimal maks temp (°C)</label>
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        placeholder="F.eks. -4"
+                        value={newSkiData.tempOptimalMax}
+                        onChange={(e) => setNewSkiData({ ...newSkiData, tempOptimalMax: e.target.value })}
+                        style={{ width: '100%', border: '1px solid #cbd5e1', padding: '10px', borderRadius: '10px', boxSizing: 'border-box' }}
+                      />
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: '8px' }}>
+                    <div>
+                      <label style={{ fontSize: '11px', fontWeight: '700', color: '#0284c7', display: 'block', marginBottom: '3px' }}>HBW (mm)</label>
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        placeholder="Ikke målt"
+                        value={newSkiData.hbw}
+                        onChange={(e) => setNewSkiData({ ...newSkiData, hbw: e.target.value })}
+                        style={{ width: '100%', border: '1px solid #cbd5e1', padding: '8px', borderRadius: '8px', boxSizing: 'border-box' }}
+                      />
+                    </div>
+                    <div>
+                      <label style={{ fontSize: '11px', fontWeight: '700', color: '#ea580c', display: 'block', marginBottom: '3px' }}>FBW (mm)</label>
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        placeholder="Ikke målt"
+                        value={newSkiData.fbw}
+                        onChange={(e) => setNewSkiData({ ...newSkiData, fbw: e.target.value })}
+                        style={{ width: '100%', border: '1px solid #cbd5e1', padding: '8px', borderRadius: '8px', boxSizing: 'border-box' }}
+                      />
+                    </div>
+                    <div>
+                      <label style={{ fontSize: '11px', fontWeight: '700', color: '#059669', display: 'block', marginBottom: '3px' }}>Lomme foran (cm)</label>
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        placeholder="Ikke målt"
+                        value={newSkiData.pocketFrontCm}
+                        onChange={(e) => setNewSkiData({ ...newSkiData, pocketFrontCm: e.target.value })}
+                        style={{ width: '100%', border: '1px solid #cbd5e1', padding: '8px', borderRadius: '8px', boxSizing: 'border-box' }}
+                      />
+                    </div>
+                    <div>
+                      <label style={{ fontSize: '11px', fontWeight: '700', color: '#059669', display: 'block', marginBottom: '3px' }}>Lomme bak (cm)</label>
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        placeholder="Ikke målt"
+                        value={newSkiData.pocketRearCm}
+                        onChange={(e) => setNewSkiData({ ...newSkiData, pocketRearCm: e.target.value })}
+                        style={{ width: '100%', border: '1px solid #cbd5e1', padding: '8px', borderRadius: '8px', boxSizing: 'border-box' }}
+                      />
+                    </div>
+                  </div>
                 </div>
-                <div>
-                  <label style={{ fontSize: '11px', fontWeight: '700', color: '#ff5500' }}>FBW (Fullvekt mm)</label>
-                  <input value={newSkiData.fbw} onChange={(e) => setNewSkiData({ ...newSkiData, fbw: e.target.value })} style={{ width: '100%', border: '1px solid #cbd5e1', padding: '6px', borderRadius: '6px', boxSizing: 'border-box' }} />
-                </div>
-              </div>
+              </details>
 
               {/* KOMMENTAR / NOTATER / MERKNAD */}
               <div>
                 <label style={{ fontSize: '12px', fontWeight: '800', color: '#0f172a', display: 'block', marginBottom: '4px' }}>
-                  📝 Kommentar / Merknad / Slip-detaljer
+                  📝 Kommentar / Merknad (valgfritt)
                 </label>
                 <textarea
-                  rows="3"
-                  placeholder="F.eks. God allroundski, fungerer suverent på nysnø og tørrvoks..."
+                  rows="2"
+                  placeholder="F.eks. God allroundski på tørrvoks..."
                   value={newSkiData.notes || ''}
                   onChange={(e) => setNewSkiData({ ...newSkiData, notes: e.target.value })}
-                  style={{ width: '100%', border: '1.5px solid #cbd5e1', padding: '10px', borderRadius: '10px', boxSizing: 'border-box', fontSize: '13px', lineHeight: 1.5 }}
+                  style={{ width: '100%', border: '1.5px solid #cbd5e1', padding: '10px', borderRadius: '10px', boxSizing: 'border-box', fontSize: '14px', lineHeight: 1.4 }}
                 />
               </div>
 
-              <button type="submit" style={{ background: '#059669', color: '#ffffff', border: 'none', padding: '14px', borderRadius: '12px', fontWeight: '800', cursor: 'pointer', fontSize: '15px' }}>
+              <button type="submit" style={{ minHeight: '48px', background: '#059669', color: '#ffffff', border: 'none', padding: '12px', borderRadius: '12px', fontWeight: '800', cursor: 'pointer', fontSize: '15px' }}>
                 ✓ Lagre ski i stallen
               </button>
             </form>
+            )}
           </div>
         )}
 

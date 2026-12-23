@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { claimSkiWithCode } from '../../../../lib/skiStorage.js';
+import { sanitizeSkiForShare } from '../../../../lib/catalog.js';
 
 export async function POST(req) {
   try {
@@ -25,7 +26,7 @@ export async function POST(req) {
     return NextResponse.json({
       success: true,
       message: '✓ Eierskifte godkjent! Skiparet er overført til din stall.',
-      ski: result.ski
+      ski: sanitizeSkiForShare(result.ski)
     });
   } catch (err) {
     return NextResponse.json({ success: false, error: err.message }, { status: 500 });
