@@ -20,6 +20,29 @@ import {
   decodeBarcodeFromFile,
   formatPreppTempBadge
 } from '../lib/catalog';
+import {
+  isUuid,
+  isRealCloudUser,
+  makeUuid,
+  resolveAthleteUuid,
+  buildSafeOfferSnapshot,
+  toAthleteRow,
+  fromAthleteRow,
+  toSkiRow,
+  fromSkiRow,
+  toWaxRow,
+  fromWaxRow,
+  getActiveCloudSession,
+  loadCloudState,
+  syncSaveRow,
+  syncSoftDeleteRow,
+  conditionalUpdateCloudRow,
+  planLocalToCloudMigration,
+  executeLocalToCloudMigration,
+  rpcOfferSki,
+  rpcCancelSki,
+  rpcClaimSki
+} from '../lib/supabaseSync';
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
 const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
@@ -1428,6 +1451,27 @@ export default function Home() {
   const [passportCopiedLink, setPassportCopiedLink] = useState(false);
   const [passportCopiedPin, setPassportCopiedPin] = useState(false);
   const [passportCopiedJson, setPassportCopiedJson] = useState(false);
+  const [offerPreviewOpen, setOfferPreviewOpen] = useState(false);
+  const [offerPreviewSnapshot, setOfferPreviewSnapshot] = useState(null);
+  const [offerUuidCode, setOfferUuidCode] = useState("");
+  const [claimCodeUuid, setClaimCodeUuid] = useState("");
+  const [claimAthleteId, setClaimAthleteId] = useState("");
+
+  // Supabase sky-synk (kun for ekte innlogget sesjon; demo forblir lokal)
+  const [syncStatus, setSyncStatus] = useState("idle"); // idle | syncing | synced | conflict | error | local
+  const [syncMessage, setSyncMessage] = useState("");
+  const [syncLastAt, setSyncLastAt] = useState("");
+  const [syncConflicts, setSyncConflicts] = useState([]);
+  const [showConflictModal, setShowConflictModal] = useState(false);
+  const [migrationOffer, setMigrationOffer] = useState(null);
+  const [migrationSourceData, setMigrationSourceData] = useState(null);
+  const [migrationBusy, setMigrationBusy] = useState(false);
+  const cloudMetaRef = useRef({ athletes: {}, skis: {}, wax: {} });
+  const syncBusyRef = useRef(false);
+  const membersRef = useRef([]);
+  const skisRef = useRef([]);
+  const preppInventoryRef = useRef({});
+  const activeMemberIdRef = useRef("");
 
   // Redigering av eksisterende ski
   const [editingSki, setEditingSki] = useState(null);
@@ -1522,6 +1566,260 @@ export default function Home() {
   const registerBrandInputRef = useRef(null);
 
   const currentMember = members.find(m => m.id === activeMemberId) || members[0] || { id: "", name: "Meg", weightKg: 75 };
+  const isCloudMode = Boolean(supabase && isRealCloudUser(user));
+
+  useEffect(() => { membersRef.current = members; }, [members]);
+  useEffect(() => { skisRef.current = skis; }, [skis]);
+  useEffect(() => { preppInventoryRef.current = preppInventory; }, [preppInventory]);
+  useEffect(() => { activeMemberIdRef.current = activeMemberId; }, [activeMemberId]);
+
+  const saveCloudMeta = (scope, meta) => {
+    cloudMetaRef.current = meta;
+    if (scope && typeof window !== "undefined") {
+      try {
+        localStorage.setItem(getScopedKey(scope, "cloud_meta"), JSON.stringify(meta));
+      } catch (e) {}
+    }
+  };
+
+  const applyCloudStateToLocal = (cloudState, scope, { preserveEmptyFallback = false } = {}) => {
+    const meta = { athletes: {}, skis: {}, wax: {} };
+    const nextMembers = [];
+    for (const r of cloudState.athletes || []) {
+      meta.athletes[r.id] = { updated_at: r.updated_at || null, deleted: Boolean(r.deleted) };
+      if (!r.deleted) nextMembers.push(fromAthleteRow(r));
+    }
+    const nextSkis = [];
+    for (const r of cloudState.skis || []) {
+      meta.skis[r.id] = { updated_at: r.updated_at || null, deleted: Boolean(r.deleted) };
+      if (!r.deleted) nextSkis.push(fromSkiRow(r));
+    }
+    const nextWax = {};
+    for (const r of cloudState.wax || []) {
+      const [key, entry] = fromWaxRow(r);
+      meta.wax[key] = { id: r.id, updated_at: r.updated_at || null, deleted: Boolean(r.deleted) };
+      if (!r.deleted) nextWax[key] = entry;
+    }
+
+    saveCloudMeta(scope, meta);
+
+    if (nextMembers.length > 0 || !preserveEmptyFallback) {
+      membersRef.current = nextMembers;
+      setMembers(nextMembers);
+      if (scope) localStorage.setItem(getScopedKey(scope, "members"), JSON.stringify(nextMembers));
+
+      const validActive = nextMembers.find(m => m.id === activeMemberIdRef.current)?.id || nextMembers[0]?.id || "";
+      activeMemberIdRef.current = validActive;
+      setActiveMemberId(validActive);
+      if (scope && validActive) localStorage.setItem(getScopedKey(scope, "active_member"), validActive);
+
+      skisRef.current = nextSkis;
+      setSkis(nextSkis);
+      if (scope) localStorage.setItem(getScopedKey(scope, "skis"), JSON.stringify(nextSkis));
+
+      preppInventoryRef.current = nextWax;
+      setPreppInventory(nextWax);
+      if (scope) localStorage.setItem(getScopedKey(scope, "prepp_inventory"), JSON.stringify(nextWax));
+
+      setSelectedSkiId(prev => {
+        if (prev && nextSkis.some(s => s.id === prev)) return prev;
+        return nextSkis.find(s => s.memberId === validActive)?.id || null;
+      });
+    }
+  };
+
+  const recordConflict = (conflictObj) => {
+    setSyncConflicts(prev => {
+      const rest = prev.filter(c => !(c.table === conflictObj.table && c.id === conflictObj.id));
+      return [...rest, conflictObj];
+    });
+    setSyncStatus("conflict");
+    setSyncMessage(conflictObj.error || "Konflikt oppdaget mellom lokal og sky.");
+  };
+
+  const refreshFromCloud = async ({ checkMigration = false, localSnapshot = null } = {}) => {
+    if (!supabase || !isRealCloudUser(user)) return;
+    if (syncBusyRef.current) return;
+    syncBusyRef.current = true;
+    const scope = activeScopeRef.current;
+    setSyncStatus(prev => prev === "conflict" ? "conflict" : "syncing");
+    setSyncMessage("Henter fra sky...");
+    try {
+      const session = await getActiveCloudSession(supabase);
+      if (!session) {
+        setSyncStatus("error");
+        setSyncMessage("Ingen aktiv Supabase-sesjon.");
+        return;
+      }
+      const userId = session.user.id;
+      const cloudState = await loadCloudState(supabase, userId);
+
+      // Tilby bekreftet engangsimport også når skydata allerede finnes (aldri automatisk, aldri demodata)
+      if (checkMigration && localSnapshot) {
+        const plan = planLocalToCloudMigration({
+          localMembers: localSnapshot.members,
+          localSkis: localSnapshot.skis,
+          localWax: localSnapshot.wax,
+          cloudState,
+          userId
+        });
+        if (plan.totalToInsert > 0) {
+          setMigrationSourceData(localSnapshot);
+          setMigrationOffer(plan);
+        } else {
+          setMigrationSourceData(null);
+          setMigrationOffer(null);
+        }
+      }
+
+      const hasCloudAthletes = (cloudState.athletes || []).some(r => !r.deleted);
+      if (hasCloudAthletes) {
+        applyCloudStateToLocal(cloudState, scope);
+      } else if (!checkMigration) {
+        // Beholder eksisterende visning hvis ingen løpere ennå i sky
+        saveCloudMeta(scope, { athletes: {}, skis: {}, wax: {} });
+      } else {
+        // Tom sky: dersom ingen engangsimport venter, vis lokal tomliste eller opprett første løper først ved behov
+        const hasPendingImport = localSnapshot && planLocalToCloudMigration({
+          localMembers: localSnapshot.members,
+          localSkis: localSnapshot.skis,
+          localWax: localSnapshot.wax,
+          cloudState,
+          userId
+        }).totalToInsert > 0;
+        if (!hasPendingImport) {
+          applyCloudStateToLocal(cloudState, scope, { preserveEmptyFallback: true });
+        }
+      }
+
+      setSyncLastAt(new Date().toISOString());
+      setSyncStatus(prev => prev === "conflict" ? "conflict" : "synced");
+      setSyncMessage(hasCloudAthletes ? "Synkronisert med sky" : "Sky klar (ingen skydata ennå)");
+    } catch (err) {
+      setSyncStatus("error");
+      setSyncMessage("Skyfeil: " + (err?.message || "ukjent feil"));
+    } finally {
+      syncBusyRef.current = false;
+    }
+  };
+
+  const handleConfirmMigration = async () => {
+    if (!supabase || !isRealCloudUser(user) || !migrationSourceData) return;
+    setMigrationBusy(true);
+    setSyncStatus("syncing");
+    setSyncMessage("Importerer valgte lokale data til sky...");
+    try {
+      const session = await getActiveCloudSession(supabase);
+      if (!session) throw new Error("Ingen aktiv Supabase-sesjon.");
+      const res = await executeLocalToCloudMigration(supabase, session.user.id, {
+        localMembers: migrationSourceData.members,
+        localSkis: migrationSourceData.skis,
+        localWax: migrationSourceData.wax
+      });
+      if (res.errors.length > 0) {
+        setSyncStatus("error");
+        setSyncMessage(`Import fullført med ${res.errors.length} feil: ${res.errors[0]}`);
+      } else {
+        setMigrationOffer(null);
+        setMigrationSourceData(null);
+        setSyncStatus("synced");
+        setSyncMessage(`Engangsimport fullført: ${res.inserted.athletes.length} løpere, ${res.inserted.skis.length} ski, ${res.inserted.wax.length} prepp.`);
+      }
+      syncBusyRef.current = false;
+      await refreshFromCloud({ checkMigration: false });
+    } catch (err) {
+      setSyncStatus("error");
+      setSyncMessage("Importfeil: " + (err?.message || "ukjent feil"));
+    } finally {
+      setMigrationBusy(false);
+    }
+  };
+
+  const handleResolveConflict = async (conflict, mode) => {
+    if (!supabase || !isRealCloudUser(user)) return;
+    const scope = activeScopeRef.current;
+    setSyncStatus("syncing");
+    try {
+      const session = await getActiveCloudSession(supabase);
+      if (!session) throw new Error("Ingen aktiv sesjon.");
+      const userId = session.user.id;
+      if (mode === "remote") {
+        // Bruk skyversjon (ingen overskriving)
+        const remote = conflict.remoteRow;
+        if (conflict.table === "athletes") {
+          const nextMeta = { ...cloudMetaRef.current, athletes: { ...cloudMetaRef.current.athletes, [conflict.id]: { updated_at: remote?.updated_at || null, deleted: Boolean(remote?.deleted) } } };
+          saveCloudMeta(scope, nextMeta);
+          const nextMembers = remote && !remote.deleted
+            ? membersRef.current.some(m => m.id === conflict.id)
+              ? membersRef.current.map(m => m.id === conflict.id ? fromAthleteRow(remote) : m)
+              : [...membersRef.current, fromAthleteRow(remote)]
+            : membersRef.current.filter(m => m.id !== conflict.id);
+          membersRef.current = nextMembers;
+          setMembers(nextMembers);
+          if (scope) localStorage.setItem(getScopedKey(scope, "members"), JSON.stringify(nextMembers));
+        } else if (conflict.table === "skis") {
+          const nextMeta = { ...cloudMetaRef.current, skis: { ...cloudMetaRef.current.skis, [conflict.id]: { updated_at: remote?.updated_at || null, deleted: Boolean(remote?.deleted) } } };
+          saveCloudMeta(scope, nextMeta);
+          const nextSkis = remote && !remote.deleted
+            ? skisRef.current.some(s => s.id === conflict.id)
+              ? skisRef.current.map(s => s.id === conflict.id ? fromSkiRow(remote) : s)
+              : [fromSkiRow(remote), ...skisRef.current]
+            : skisRef.current.filter(s => s.id !== conflict.id);
+          skisRef.current = nextSkis;
+          setSkis(nextSkis);
+          if (scope) localStorage.setItem(getScopedKey(scope, "skis"), JSON.stringify(nextSkis));
+        } else if (conflict.table === "wax_inventory") {
+          const itemKey = String(remote?.payload?.catalogItemId || conflict.localRow?.payload?.catalogItemId || conflict.id);
+          const nextMeta = { ...cloudMetaRef.current, wax: { ...cloudMetaRef.current.wax, [itemKey]: { id: conflict.id, updated_at: remote?.updated_at || null, deleted: Boolean(remote?.deleted) } } };
+          saveCloudMeta(scope, nextMeta);
+          const nextWax = { ...preppInventoryRef.current };
+          if (remote && !remote.deleted) {
+            const [, entry] = fromWaxRow(remote);
+            nextWax[itemKey] = entry;
+          } else {
+            delete nextWax[itemKey];
+          }
+          preppInventoryRef.current = nextWax;
+          setPreppInventory(nextWax);
+          if (scope) localStorage.setItem(getScopedKey(scope, "prepp_inventory"), JSON.stringify(nextWax));
+        }
+      } else if (mode === "local") {
+        // Betinget overskriving mot hentet server updated_at (brukerens eksplisitte valg)
+        const targetUpdatedAt = conflict.remoteRow?.updated_at || null;
+        const rowToWrite = { ...conflict.localRow, user_id: userId };
+        const res = await conditionalUpdateCloudRow(supabase, conflict.table, rowToWrite, targetUpdatedAt);
+        if (res.status !== "ok") {
+          if (res.status === "conflict") {
+            recordConflict({ ...conflict, remoteRow: res.remoteRow, error: res.error });
+            return;
+          }
+          throw new Error(res.error || "Kunne ikke lagre lokal versjon.");
+        }
+        const saved = res.row;
+        if (conflict.table === "athletes") {
+          saveCloudMeta(scope, { ...cloudMetaRef.current, athletes: { ...cloudMetaRef.current.athletes, [saved.id]: { updated_at: saved.updated_at, deleted: Boolean(saved.deleted) } } });
+        } else if (conflict.table === "skis") {
+          saveCloudMeta(scope, { ...cloudMetaRef.current, skis: { ...cloudMetaRef.current.skis, [saved.id]: { updated_at: saved.updated_at, deleted: Boolean(saved.deleted) } } });
+        } else if (conflict.table === "wax_inventory") {
+          const itemKey = String(saved.payload?.catalogItemId || conflict.id);
+          saveCloudMeta(scope, { ...cloudMetaRef.current, wax: { ...cloudMetaRef.current.wax, [itemKey]: { id: saved.id, updated_at: saved.updated_at, deleted: Boolean(saved.deleted) } } });
+        }
+      }
+
+      setSyncConflicts(prev => {
+        const next = prev.filter(c => !(c.table === conflict.table && c.id === conflict.id));
+        if (next.length === 0) {
+          setSyncStatus("synced");
+          setSyncMessage("Konflikt løst og synkronisert");
+          setShowConflictModal(false);
+        }
+        return next;
+      });
+    } catch (err) {
+      setSyncStatus("error");
+      setSyncMessage("Konfliktløsning feilet: " + (err?.message || "ukjent feil"));
+    }
+  };
 
   useEffect(() => {
     const handleBeforeInstall = (e) => {
@@ -1646,7 +1944,8 @@ export default function Home() {
         loadedMembers = INITIAL_MEMBERS;
       } else {
         const displayName = user?.user_metadata?.full_name?.split(" ")[0] || user?.email?.split("@")[0] || "Meg";
-        loadedMembers = [{ id: `m-${scope}`, name: displayName, weightKg: 75 }];
+        const defaultAthleteId = isRealCloudUser(user) ? resolveAthleteUuid("default", user.id) : `m-${scope}`;
+        loadedMembers = [{ id: defaultAthleteId, name: displayName, weightKg: 75 }];
         localStorage.setItem(getScopedKey(scope, "members"), JSON.stringify(loadedMembers));
       }
     }
@@ -1721,7 +2020,59 @@ export default function Home() {
       } catch (e) {}
     }
     setPreppInventory(loadedInv);
+
+    // Last lagrede sky-metadata (updated_at per rad) for denne kontoen
+    let loadedMeta = { athletes: {}, skis: {}, wax: {} };
+    const savedMeta = localStorage.getItem(getScopedKey(scope, "cloud_meta"));
+    if (savedMeta) {
+      try {
+        const parsed = JSON.parse(savedMeta);
+        if (parsed && typeof parsed === "object") {
+          loadedMeta = {
+            athletes: parsed.athletes || {},
+            skis: parsed.skis || {},
+            wax: parsed.wax || {}
+          };
+        }
+      } catch (e) {}
+    }
+    cloudMetaRef.current = loadedMeta;
+    setSyncConflicts([]);
+    setMigrationOffer(null);
+    setMigrationSourceData(null);
+    setOfferPreviewOpen(false);
+    setOfferPreviewSnapshot(null);
+    setOfferUuidCode("");
+
+    if (isDemo || !supabase || !isRealCloudUser(user)) {
+      setSyncStatus("local");
+      setSyncMessage(isDemo ? "Demo (kun lokalt – synkes aldri til sky)" : "Lokal modus");
+      return;
+    }
+
+    // Ekte innlogget Supabase-sesjon: hent skydata + tilby bekreftet engangsimport ved behov
+    const localSnapshot = {
+      members: savedMembers ? loadedMembers : [],
+      skis: savedSkis ? loadedSkis : [],
+      wax: savedInv ? loadedInv : {}
+    };
+    refreshFromCloud({ checkMigration: true, localSnapshot });
   }, [user?.id]);
+
+  // Oppdater fra sky når brukeren kommer tilbake til fanen (fokus)
+  useEffect(() => {
+    if (!isCloudMode) return;
+    const onFocus = () => refreshFromCloud({ checkMigration: false });
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") refreshFromCloud({ checkMigration: false });
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [isCloudMode, user?.id]);
 
   const ensureSkisCatalogLoaded = async () => {
     if (skisCatalog.length > 0) return skisCatalog;
@@ -1757,11 +2108,41 @@ export default function Home() {
   };
 
   const handleUpdatePreppInventory = (itemId, entry) => {
-    const updated = { ...preppInventory, [itemId]: entry };
+    const updated = { ...preppInventoryRef.current, [itemId]: entry };
+    preppInventoryRef.current = updated;
     setPreppInventory(updated);
     const scope = activeScopeRef.current;
     if (scope) {
       localStorage.setItem(getScopedKey(scope, "prepp_inventory"), JSON.stringify(updated));
+    }
+    if (supabase && isRealCloudUser(user) && scope && scope !== "demo") {
+      (async () => {
+        try {
+          setSyncStatus("syncing");
+          const session = await getActiveCloudSession(supabase);
+          if (!session) throw new Error("Ingen aktiv sesjon.");
+          const meta = cloudMetaRef.current.wax?.[itemId];
+          const row = toWaxRow(itemId, entry, session.user.id, meta?.id || null);
+          const res = await syncSaveRow(supabase, "wax_inventory", row, meta?.updated_at || null);
+          if (res.status === "ok") {
+            saveCloudMeta(scope, {
+              ...cloudMetaRef.current,
+              wax: { ...cloudMetaRef.current.wax, [itemId]: { id: res.row.id, updated_at: res.row.updated_at, deleted: Boolean(res.row.deleted) } }
+            });
+            setSyncLastAt(new Date().toISOString());
+            setSyncStatus(prev => prev === "conflict" ? "conflict" : "synced");
+            setSyncMessage("Smørebod synkronisert");
+          } else if (res.status === "conflict") {
+            recordConflict({ table: "wax_inventory", id: row.id, label: `Prepp (${itemId})`, expectedUpdatedAt: meta?.updated_at || null, localRow: row, remoteRow: res.remoteRow, error: res.error });
+          } else {
+            setSyncStatus("error");
+            setSyncMessage("Smørebod-synk feilet: " + res.error);
+          }
+        } catch (err) {
+          setSyncStatus("error");
+          setSyncMessage("Smørebod-synk feilet: " + (err?.message || "ukjent feil"));
+        }
+      })();
     }
   };
 
@@ -1810,21 +2191,146 @@ export default function Home() {
   }, [selectedSpot?.lat, selectedSpot?.lon]);
 
   const persistMembers = (updated) => {
+    const prevList = membersRef.current;
+    membersRef.current = updated;
     setMembers(updated);
     const scope = activeScopeRef.current;
     if (scope) localStorage.setItem(getScopedKey(scope, "members"), JSON.stringify(updated));
+
+    if (supabase && isRealCloudUser(user) && scope && scope !== "demo") {
+      const prevById = new Map(prevList.map(m => [m.id, m]));
+      const changed = updated.filter(m => !prevById.has(m.id) || prevById.get(m.id) !== m);
+      if (changed.length > 0) {
+        (async () => {
+          try {
+            setSyncStatus("syncing");
+            const session = await getActiveCloudSession(supabase);
+            if (!session) throw new Error("Ingen aktiv sesjon.");
+            for (const m of changed) {
+              if (!isUuid(m.id)) continue;
+              const expectedUpdatedAt = cloudMetaRef.current.athletes?.[m.id]?.updated_at || null;
+              const row = toAthleteRow(m, session.user.id, m.id);
+              const res = await syncSaveRow(supabase, "athletes", row, expectedUpdatedAt);
+              if (res.status === "ok") {
+                saveCloudMeta(scope, {
+                  ...cloudMetaRef.current,
+                  athletes: { ...cloudMetaRef.current.athletes, [res.row.id]: { updated_at: res.row.updated_at, deleted: Boolean(res.row.deleted) } }
+                });
+                setSyncLastAt(new Date().toISOString());
+                setSyncStatus(prev => prev === "conflict" ? "conflict" : "synced");
+                setSyncMessage("Løpere synkronisert");
+              } else if (res.status === "conflict") {
+                recordConflict({ table: "athletes", id: row.id, label: `Løper: ${m.name}`, expectedUpdatedAt, localRow: row, remoteRow: res.remoteRow, error: res.error });
+              } else {
+                setSyncStatus("error");
+                setSyncMessage("Løpersynk feilet: " + res.error);
+              }
+            }
+          } catch (err) {
+            setSyncStatus("error");
+            setSyncMessage("Løpersynk feilet: " + (err?.message || "ukjent feil"));
+          }
+        })();
+      }
+    }
   };
 
   const persistActiveMember = (memberId) => {
+    activeMemberIdRef.current = memberId;
     setActiveMemberId(memberId);
     const scope = activeScopeRef.current;
     if (scope) localStorage.setItem(getScopedKey(scope, "active_member"), memberId);
   };
 
   const persistSkis = (updatedSkis) => {
+    const prevList = skisRef.current;
+    skisRef.current = updatedSkis;
     setSkis(updatedSkis);
     const scope = activeScopeRef.current;
     if (scope) localStorage.setItem(getScopedKey(scope, "skis"), JSON.stringify(updatedSkis));
+
+    if (supabase && isRealCloudUser(user) && scope && scope !== "demo") {
+      const prevById = new Map(prevList.map(s => [s.id, s]));
+      const nextById = new Map(updatedSkis.map(s => [s.id, s]));
+      const changed = updatedSkis.filter(s => !prevById.has(s.id) || prevById.get(s.id) !== s);
+      const removed = prevList.filter(s => !nextById.has(s.id));
+
+      if (changed.length > 0 || removed.length > 0) {
+        (async () => {
+          try {
+            setSyncStatus("syncing");
+            const session = await getActiveCloudSession(supabase);
+            if (!session) throw new Error("Ingen aktiv sesjon.");
+            const userId = session.user.id;
+
+            for (const s of changed) {
+              if (!isUuid(s.id) || !isUuid(s.memberId)) continue;
+              // Sikre at referert løperrad finnes i sky før ski settes inn
+              if (!cloudMetaRef.current.athletes?.[s.memberId]) {
+                const refMember = membersRef.current.find(m => m.id === s.memberId);
+                if (refMember) {
+                  const athRow = toAthleteRow(refMember, userId, refMember.id);
+                  const athRes = await syncSaveRow(supabase, "athletes", athRow, null);
+                  if (athRes.status === "ok") {
+                    saveCloudMeta(scope, {
+                      ...cloudMetaRef.current,
+                      athletes: { ...cloudMetaRef.current.athletes, [athRes.row.id]: { updated_at: athRes.row.updated_at, deleted: Boolean(athRes.row.deleted) } }
+                    });
+                  } else if (athRes.status === "conflict" && athRes.remoteRow) {
+                    saveCloudMeta(scope, {
+                      ...cloudMetaRef.current,
+                      athletes: { ...cloudMetaRef.current.athletes, [athRes.remoteRow.id]: { updated_at: athRes.remoteRow.updated_at, deleted: Boolean(athRes.remoteRow.deleted) } }
+                    });
+                  }
+                }
+              }
+              const expectedUpdatedAt = cloudMetaRef.current.skis?.[s.id]?.updated_at || null;
+              const row = toSkiRow(s, userId, s.memberId, s.id);
+              const res = await syncSaveRow(supabase, "skis", row, expectedUpdatedAt);
+              if (res.status === "ok") {
+                saveCloudMeta(scope, {
+                  ...cloudMetaRef.current,
+                  skis: { ...cloudMetaRef.current.skis, [res.row.id]: { updated_at: res.row.updated_at, deleted: Boolean(res.row.deleted) } }
+                });
+                setSyncLastAt(new Date().toISOString());
+                setSyncStatus(prev => prev === "conflict" ? "conflict" : "synced");
+                setSyncMessage("Skipark synkronisert");
+              } else if (res.status === "conflict") {
+                recordConflict({ table: "skis", id: row.id, label: `${s.skiNumber || ''} ${s.brand} ${s.model}`.trim(), expectedUpdatedAt, localRow: row, remoteRow: res.remoteRow, error: res.error });
+              } else {
+                setSyncStatus("error");
+                setSyncMessage("Skisynk feilet: " + res.error);
+              }
+            }
+
+            // Soft delete i skyen (aldri hard delete)
+            for (const s of removed) {
+              if (!isUuid(s.id) || !isUuid(s.memberId)) continue;
+              const expectedUpdatedAt = cloudMetaRef.current.skis?.[s.id]?.updated_at || null;
+              const rowBase = toSkiRow(s, userId, s.memberId, s.id);
+              const res = await syncSoftDeleteRow(supabase, "skis", rowBase, expectedUpdatedAt);
+              if (res.status === "ok") {
+                saveCloudMeta(scope, {
+                  ...cloudMetaRef.current,
+                  skis: { ...cloudMetaRef.current.skis, [res.row.id]: { updated_at: res.row.updated_at, deleted: true } }
+                });
+                setSyncLastAt(new Date().toISOString());
+                setSyncStatus(prev => prev === "conflict" ? "conflict" : "synced");
+                setSyncMessage("Skipar arkivert i sky (soft delete)");
+              } else if (res.status === "conflict") {
+                recordConflict({ table: "skis", id: rowBase.id, label: `Arkivering: ${s.brand} ${s.model}`, expectedUpdatedAt, localRow: { ...rowBase, deleted: true }, remoteRow: res.remoteRow, error: res.error });
+              } else {
+                setSyncStatus("error");
+                setSyncMessage("Arkivering feilet: " + res.error);
+              }
+            }
+          } catch (err) {
+            setSyncStatus("error");
+            setSyncMessage("Skisynk feilet: " + (err?.message || "ukjent feil"));
+          }
+        })();
+      }
+    }
   };
 
   const persistSpots = (updatedSpots) => {
@@ -1953,7 +2459,7 @@ export default function Home() {
       setAddMemberError("Oppgi en gyldig vekt i kg (over 0).");
       return false;
     }
-    const newM = { id: "m-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6), name: cleanName, weightKg: parsedWeight };
+    const newM = { id: makeUuid(), name: cleanName, weightKg: parsedWeight };
     const updated = [...members, newM];
     persistMembers(updated);
     persistActiveMember(newM.id);
@@ -2307,8 +2813,14 @@ export default function Home() {
     setPassportCopiedLink(false);
     setPassportCopiedPin(false);
     setPassportCopiedJson(false);
+    setOfferPreviewOpen(false);
+    setOfferPreviewSnapshot(null);
+    setOfferUuidCode(ski.offerCode || "");
 
-    // Synkroniser skien til delt server-lagring slik at delingslenken fungerer direkte
+    // Ved ekte Supabase-innlogging brukes RPC for eierskifte (ikke /api/ski/*).
+    if (isCloudMode) return;
+
+    // Synkroniser skien til delt server-lagring slik at delingslenken fungerer direkte i lokal/demo-modus
     try {
       const safeSki = sanitizeSkiForShare(ski);
       const res = await fetch(`/api/ski/${encodeURIComponent(ski.id)}`, {
@@ -2331,8 +2843,64 @@ export default function Home() {
     }
   };
 
+  const handlePrepareOfferPreview = () => {
+    if (!passportModalSki) return;
+    const snapshot = buildSafeOfferSnapshot(passportModalSki);
+    setOfferPreviewSnapshot(snapshot);
+    setOfferPreviewOpen(true);
+  };
+
+  const handleApproveOfferSki = async () => {
+    if (!passportModalSki || !offerPreviewSnapshot || !supabase || !isCloudMode) return;
+    setPassportTransferLoading(true);
+    try {
+      const code = await rpcOfferSki(supabase, passportModalSki.id, offerPreviewSnapshot);
+      setOfferUuidCode(code);
+      setOfferPreviewOpen(false);
+      setPassportModalSki(prev => prev && prev.id === passportModalSki.id ? { ...prev, transferActive: true, offerCode: code } : prev);
+      const updated = skisRef.current.map(s => s.id === passportModalSki.id ? { ...s, transferActive: true } : s);
+      // Oppdaterer kun lokal status (selve offer ligger i Supabase RPC)
+      skisRef.current = updated;
+      setSkis(updated);
+      const scope = activeScopeRef.current;
+      if (scope) localStorage.setItem(getScopedKey(scope, "skis"), JSON.stringify(updated));
+      setSyncMessage("Engangskode (24t) opprettet via offer_ski");
+    } catch (err) {
+      alert("Kunne ikke aktivere eierskifte: " + (err?.message || "ukjent feil"));
+    } finally {
+      setPassportTransferLoading(false);
+    }
+  };
+
+  const handleCancelOfferSki = async () => {
+    if (!passportModalSki || !supabase || !isCloudMode) return;
+    setPassportTransferLoading(true);
+    try {
+      await rpcCancelSki(supabase, passportModalSki.id);
+      setOfferUuidCode("");
+      setOfferPreviewOpen(false);
+      setOfferPreviewSnapshot(null);
+      setPassportModalSki(prev => prev && prev.id === passportModalSki.id ? { ...prev, transferActive: false, offerCode: "" } : prev);
+      const updated = skisRef.current.map(s => s.id === passportModalSki.id ? { ...s, transferActive: false } : s);
+      skisRef.current = updated;
+      setSkis(updated);
+      const scope = activeScopeRef.current;
+      if (scope) localStorage.setItem(getScopedKey(scope, "skis"), JSON.stringify(updated));
+      setSyncMessage("Eierskifte avbrutt (cancel_ski)");
+    } catch (err) {
+      alert("Kunne ikke avbryte eierskifte: " + (err?.message || "ukjent feil"));
+    } finally {
+      setPassportTransferLoading(false);
+    }
+  };
+
   const handleToggleTransfer = async (active) => {
     if (!passportModalSki) return;
+    if (isCloudMode) {
+      if (active) handlePrepareOfferPreview();
+      else await handleCancelOfferSki();
+      return;
+    }
     setPassportTransferLoading(true);
     try {
       const res = await fetch(`/api/ski/${encodeURIComponent(passportModalSki.id)}`, {
@@ -2444,12 +3012,14 @@ export default function Home() {
     const updated = skis.map(s => s.id === cleanSki.id ? cleanSki : s);
     persistSkis(updated);
 
-    // Oppdater også på server for delingslenken (aldri privat beholdning)
-    fetch(`/api/ski/${encodeURIComponent(cleanSki.id)}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ski: sanitizeSkiForShare(cleanSki) })
-    }).catch(() => {});
+    // Oppdater offentlig delingsbuffer kun i lokal/demo-modus (skybrukere bruker Supabase)
+    if (!isCloudMode) {
+      fetch(`/api/ski/${encodeURIComponent(cleanSki.id)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ski: sanitizeSkiForShare(cleanSki) })
+      }).catch(() => {});
+    }
 
     setEditingSki(null);
     setEditError("");
@@ -2523,10 +3093,37 @@ export default function Home() {
     }
   };
 
+  const handleClaimSkiCloud = async (e) => {
+    e.preventDefault();
+    if (!supabase || !isCloudMode) return;
+    const cleanCode = claimCodeUuid.trim();
+    const targetAthlete = claimAthleteId || activeMemberId;
+    if (!isUuid(cleanCode)) {
+      return alert("Oppgi en gyldig engangskode (UUID) fra selger.");
+    }
+    if (!isUuid(targetAthlete)) {
+      return alert("Velg en gyldig mottaker-løper først.");
+    }
+    setImportLoading(true);
+    try {
+      const newSkiId = await rpcClaimSki(supabase, cleanCode, targetAthlete);
+      setShowImportPassportModal(false);
+      setClaimCodeUuid("");
+      await refreshFromCloud({ checkMigration: false });
+      setSelectedSkiId(newSkiId);
+      setView("detail");
+      alert("✓ Eierskifte fullført via Supabase! Skiparet ligger nå i din stall og selgers rad er automatisk arkivert.");
+    } catch (err) {
+      alert("Overtakelse feilet: " + (err?.message || "ukjent feil"));
+    } finally {
+      setImportLoading(false);
+    }
+  };
+
   const handleImportPassport = (jsonString) => {
     try {
       const data = JSON.parse(jsonString.trim());
-      const result = applySkiCardCopyImport(data, skis, activeMemberId);
+      const result = applySkiCardCopyImport(data, skis, activeMemberId, { makeId: makeUuid });
       persistSkis(result.skis);
       setSelectedSkiId(result.ski.id);
       setShowImportPassportModal(false);
@@ -3128,6 +3725,68 @@ export default function Home() {
           skiCount={memberSkis.length}
         />
 
+        {/* KOMPAKT SYNKR.-STATUS, KONFLIKT & BEKREFTET ENGANGSIMPORT */}
+        {(isCloudMode || syncStatus === "local") && (
+          <div style={{ marginTop: '10px', background: syncStatus === 'conflict' ? '#fef2f2' : syncStatus === 'error' ? '#fff7ed' : isCloudMode ? '#f0fdf4' : '#f8fafc', border: '1px solid ' + (syncStatus === 'conflict' ? '#fca5a5' : syncStatus === 'error' ? '#fdba74' : isCloudMode ? '#bbf7d0' : '#e2e8f0'), borderRadius: '12px', padding: '8px 12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '12px' }}>
+            <span style={{ color: syncStatus === 'conflict' ? '#b91c1c' : syncStatus === 'error' ? '#9a3412' : isCloudMode ? '#166534' : '#475569', fontWeight: '700' }}>
+              {syncStatus === 'syncing' ? '↻ ' : syncStatus === 'conflict' ? '⚠ ' : syncStatus === 'error' ? '✕ ' : isCloudMode ? '✓ ' : '● '}
+              {syncMessage || (isCloudMode ? 'Sky tilkoblet' : 'Lokal modus')}
+              {syncLastAt && isCloudMode && syncStatus === 'synced' ? ` (${new Date(syncLastAt).toLocaleTimeString('nb-NO', { hour: '2-digit', minute: '2-digit' })})` : ''}
+            </span>
+            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+              {syncConflicts.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowConflictModal(true)}
+                  style={{ minHeight: '36px', background: '#dc2626', color: '#fff', border: 'none', borderRadius: '8px', padding: '4px 10px', fontSize: '12px', fontWeight: '800', cursor: 'pointer' }}
+                >
+                  Løs konflikt ({syncConflicts.length})
+                </button>
+              )}
+              {isCloudMode && (
+                <button
+                  type="button"
+                  onClick={() => refreshFromCloud({ checkMigration: false })}
+                  style={{ minHeight: '36px', background: '#ffffff', color: '#0f172a', border: '1px solid #cbd5e1', borderRadius: '8px', padding: '4px 10px', fontSize: '12px', fontWeight: '700', cursor: 'pointer' }}
+                >
+                  Oppdater
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {isCloudMode && migrationOffer && migrationOffer.totalToInsert > 0 && (
+          <div style={{ marginTop: '10px', background: '#eff6ff', border: '1.5px solid #0284c7', borderRadius: '14px', padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+            <div style={{ fontSize: '13px', fontWeight: '900', color: '#0369a1' }}>
+              Bekreftet engangsimport fra lokal kontobackup
+            </div>
+            <div style={{ fontSize: '12px', color: '#334155', lineHeight: 1.4 }}>
+              Fant <strong>{migrationOffer.athletesToInsert.length}</strong> løpere, <strong>{migrationOffer.skisToInsert.length}</strong> skipar og <strong>{migrationOffer.waxToInsert.length}</strong> prepp-oppføringer som ikke finnes i skyen ennå.
+              {migrationOffer.skippedExistingCount > 0 ? ` (${migrationOffer.skippedExistingCount} eksisterende rader overskrives ikke.)` : ''}
+              {migrationOffer.skippedDemoCount > 0 ? ` (${migrationOffer.skippedDemoCount} demo-rader hoppes over.)` : ''}
+            </div>
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                disabled={migrationBusy}
+                onClick={handleConfirmMigration}
+                style={{ minHeight: '44px', background: '#0284c7', color: '#fff', border: 'none', borderRadius: '10px', padding: '8px 14px', fontSize: '13px', fontWeight: '800', cursor: migrationBusy ? 'wait' : 'pointer' }}
+              >
+                {migrationBusy ? 'Importerer...' : 'Importer til sky uten duplikater'}
+              </button>
+              <button
+                type="button"
+                disabled={migrationBusy}
+                onClick={() => setMigrationOffer(null)}
+                style={{ minHeight: '44px', background: '#ffffff', color: '#475569', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '8px 14px', fontSize: '13px', fontWeight: '700', cursor: 'pointer' }}
+              >
+                Ikke nå
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* OCR PROSESSERING STATUS */}
         {isOcrProcessing && (
           <div style={{ background: '#0284c7', color: '#fff', padding: '14px 20px', borderRadius: '14px', marginTop: '16px', display: 'flex', alignItems: 'center', gap: '12px' }}>
@@ -3679,61 +4338,140 @@ export default function Home() {
                 </div>
               </div>
 
-              {/* SEKSJON 2: FAKTISK EIERSKIFTE MED ENGANGSKODE */}
-              <div style={{ background: passportModalSki.transferActive ? '#f0fdf4' : '#fafafa', padding: '16px', borderRadius: '16px', border: '1.5px solid ' + (passportModalSki.transferActive ? '#86efac' : '#e2e8f0'), marginBottom: '16px' }}>
+              {/* SEKSJON 2: FAKTISK EIERSKIFTE (SUPABASE RPC VED INNLOGGING, ELLERS LOKAL PIN) */}
+              <div style={{ background: (offerUuidCode || passportModalSki.transferActive) ? '#f0fdf4' : '#fafafa', padding: '16px', borderRadius: '16px', border: '1.5px solid ' + ((offerUuidCode || passportModalSki.transferActive) ? '#86efac' : '#e2e8f0'), marginBottom: '16px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px', gap: '8px', flexWrap: 'wrap' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', fontWeight: '900', color: passportModalSki.transferActive ? '#166534' : '#0f172a' }}>
-                    <span>{passportModalSki.transferActive ? '🎉' : '🔒'}</span>
-                    <span>2. FAKTISK EIERSKIFTE (PIN-KODE)</span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', fontWeight: '900', color: (offerUuidCode || passportModalSki.transferActive) ? '#166534' : '#0f172a' }}>
+                    <span>{(offerUuidCode || passportModalSki.transferActive) ? '🎉' : '🔒'}</span>
+                    <span>{isCloudMode ? '2. FAKTISK EIERSKIFTE (SUPABASE 24T KODE)' : '2. FAKTISK EIERSKIFTE (PIN-KODE)'}</span>
                   </div>
-                  <span style={{ fontSize: '11px', fontWeight: '800', padding: '3px 8px', borderRadius: '6px', background: passportModalSki.transferActive ? '#bbf7d0' : '#e2e8f0', color: passportModalSki.transferActive ? '#166534' : '#64748b' }}>
-                    {passportModalSki.transferActive ? 'AKTIV OVERFØRING' : 'LÅST / PRIVAT'}
+                  <span style={{ fontSize: '11px', fontWeight: '800', padding: '3px 8px', borderRadius: '6px', background: (offerUuidCode || passportModalSki.transferActive) ? '#bbf7d0' : '#e2e8f0', color: (offerUuidCode || passportModalSki.transferActive) ? '#166534' : '#64748b' }}>
+                    {(offerUuidCode || passportModalSki.transferActive) ? 'AKTIV OVERFØRING' : 'LÅST / PRIVAT'}
                   </span>
                 </div>
 
-                <p style={{ margin: '0 0 12px 0', fontSize: '12px', color: passportModalSki.transferActive ? '#15803d' : '#64748b', lineHeight: 1.4 }}>
-                  {passportModalSki.transferActive
-                    ? 'Overføring er aktivert. Gi den 4-sifrede engangskoden til kjøper. Koden deaktiveres etter bruk. Fordi stallen lagres lokalt i nettleseren, sletter du selv paret fra din stall etter salg.'
-                    : 'Aktiver engangskode for å la kjøper overta paret med teknisk historikk (uten persondata).'}
-                </p>
+                {isCloudMode ? (
+                  <>
+                    <p style={{ margin: '0 0 12px 0', fontSize: '12px', color: (offerUuidCode || passportModalSki.transferActive) ? '#15803d' : '#64748b', lineHeight: 1.4 }}>
+                      {offerUuidCode
+                        ? 'Engangskoden (UUID) er gyldig i 24 timer. Når kjøper løser den inn via claim_ski(), arkiveres din rad automatisk.'
+                        : 'Før godkjenning vises nøyaktig teknisk ski.payload (spesifikasjoner + strukturert historikk uten persondata, fritekst, ID eller GPS).'}
+                    </p>
 
-                {passportModalSki.transferActive ? (
-                  <div style={{ background: '#ffffff', border: '2px dashed #86efac', borderRadius: '12px', padding: '14px', textAlign: 'center', marginBottom: '10px' }}>
-                    <div style={{ fontSize: '11px', fontWeight: '800', color: '#166534', textTransform: 'uppercase', marginBottom: '4px' }}>
-                      Engangskode (PIN for kjøper)
-                    </div>
-                    <div style={{ fontSize: '32px', fontWeight: '900', letterSpacing: '0.25em', color: '#15803d', fontFamily: 'monospace' }}>
-                      {passportModalSki.transferCode || '—'}
-                    </div>
-                    <div style={{ display: 'flex', justifyContent: 'center', gap: '8px', marginTop: '10px', flexWrap: 'wrap' }}>
-                      <button
-                        type="button"
-                        disabled={!passportModalSki.transferCode}
-                        onClick={() => handleCopyTransferPin(passportModalSki.transferCode)}
-                        style={{ minHeight: '44px', background: passportCopiedPin ? '#dcfce7' : '#16a34a', color: passportCopiedPin ? '#15803d' : '#ffffff', border: 'none', padding: '7px 14px', borderRadius: '8px', fontWeight: '800', fontSize: '12px', cursor: passportModalSki.transferCode ? 'pointer' : 'not-allowed' }}
-                      >
-                        {passportCopiedPin ? '✓ PIN kopiert!' : '📋 Kopier PIN'}
-                      </button>
+                    {offerPreviewOpen && offerPreviewSnapshot && (
+                      <div style={{ background: '#ffffff', border: '1.5px solid #0284c7', borderRadius: '12px', padding: '12px', marginBottom: '12px' }}>
+                        <div style={{ fontSize: '12px', fontWeight: '900', color: '#0369a1', marginBottom: '6px' }}>
+                          Forhåndsvisning av eksakt snapshot som sendes til offer_ski()
+                        </div>
+                        <pre style={{ margin: 0, maxHeight: '190px', overflow: 'auto', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '8px', padding: '8px', fontSize: '11px', lineHeight: 1.35, color: '#0f172a' }}>
+                          {JSON.stringify(offerPreviewSnapshot, null, 2)}
+                        </pre>
+                        <div style={{ display: 'flex', gap: '8px', marginTop: '10px', flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            disabled={passportTransferLoading}
+                            onClick={handleApproveOfferSki}
+                            style={{ minHeight: '44px', background: '#16a34a', color: '#ffffff', border: 'none', padding: '8px 14px', borderRadius: '10px', fontWeight: '800', fontSize: '12px', cursor: passportTransferLoading ? 'wait' : 'pointer' }}
+                          >
+                            {passportTransferLoading ? 'Oppretter...' : '✓ Godkjenn og lag engangskode'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => { setOfferPreviewOpen(false); setOfferPreviewSnapshot(null); }}
+                            style={{ minHeight: '44px', background: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', padding: '8px 14px', borderRadius: '10px', fontWeight: '700', fontSize: '12px', cursor: 'pointer' }}
+                          >
+                            Avbryt
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {(offerUuidCode || passportModalSki.transferActive) ? (
+                      <div style={{ background: '#ffffff', border: '2px dashed #86efac', borderRadius: '12px', padding: '14px', textAlign: 'center', marginBottom: '10px' }}>
+                        <div style={{ fontSize: '11px', fontWeight: '800', color: '#166534', textTransform: 'uppercase', marginBottom: '4px' }}>
+                          Engangskode (UUID, 24 timer)
+                        </div>
+                        <div style={{ fontSize: '13px', fontWeight: '900', color: '#15803d', fontFamily: 'monospace', wordBreak: 'break-all' }}>
+                          {offerUuidCode || 'Aktiv i sky (lagret ved opprettelse)'}
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'center', gap: '8px', marginTop: '10px', flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            disabled={!offerUuidCode}
+                            onClick={() => handleCopyTransferPin(offerUuidCode)}
+                            style={{ minHeight: '44px', background: passportCopiedPin ? '#dcfce7' : '#16a34a', color: passportCopiedPin ? '#15803d' : '#ffffff', border: 'none', padding: '7px 14px', borderRadius: '8px', fontWeight: '800', fontSize: '12px', cursor: offerUuidCode ? 'pointer' : 'not-allowed' }}
+                          >
+                            {passportCopiedPin ? '✓ Kode kopiert!' : '📋 Kopier UUID-kode'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={passportTransferLoading}
+                            onClick={handleCancelOfferSki}
+                            style={{ minHeight: '44px', background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', padding: '7px 14px', borderRadius: '8px', fontWeight: '800', fontSize: '12px', cursor: 'pointer' }}
+                          >
+                            🛑 Avbryt eierskifte
+                          </button>
+                        </div>
+                      </div>
+                    ) : !offerPreviewOpen ? (
                       <button
                         type="button"
                         disabled={passportTransferLoading}
-                        onClick={() => handleToggleTransfer(false)}
-                        style={{ minHeight: '44px', background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', padding: '7px 14px', borderRadius: '8px', fontWeight: '800', fontSize: '12px', cursor: 'pointer' }}
+                        onClick={handlePrepareOfferPreview}
+                        style={{ minHeight: '44px', background: '#16a34a', color: '#ffffff', border: 'none', padding: '10px 18px', borderRadius: '10px', fontWeight: '800', fontSize: '13px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px' }}
                       >
-                        🛑 Deaktiver overføring
+                        <span>🔑</span>
+                        <span>Forhåndsvis & aktiver eierskifte</span>
                       </button>
-                    </div>
-                  </div>
+                    ) : null}
+                  </>
                 ) : (
-                  <button
-                    type="button"
-                    disabled={passportTransferLoading}
-                    onClick={() => handleToggleTransfer(true)}
-                    style={{ minHeight: '44px', background: '#16a34a', color: '#ffffff', border: 'none', padding: '10px 18px', borderRadius: '10px', fontWeight: '800', fontSize: '13px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px' }}
-                  >
-                    <span>🔑</span>
-                    <span>{passportTransferLoading ? 'Aktiverer...' : 'Aktiver eierskifte & lag engangskode'}</span>
-                  </button>
+                  <>
+                    <p style={{ margin: '0 0 12px 0', fontSize: '12px', color: passportModalSki.transferActive ? '#15803d' : '#64748b', lineHeight: 1.4 }}>
+                      {passportModalSki.transferActive
+                        ? 'Overføring er aktivert. Gi den 4-sifrede engangskoden til kjøper. Koden deaktiveres etter bruk. Fordi stallen lagres lokalt i nettleseren, sletter du selv paret fra din stall etter salg.'
+                        : 'Aktiver engangskode for å la kjøper overta paret med teknisk historikk (uten persondata).'}
+                    </p>
+
+                    {passportModalSki.transferActive ? (
+                      <div style={{ background: '#ffffff', border: '2px dashed #86efac', borderRadius: '12px', padding: '14px', textAlign: 'center', marginBottom: '10px' }}>
+                        <div style={{ fontSize: '11px', fontWeight: '800', color: '#166534', textTransform: 'uppercase', marginBottom: '4px' }}>
+                          Engangskode (PIN for kjøper)
+                        </div>
+                        <div style={{ fontSize: '32px', fontWeight: '900', letterSpacing: '0.25em', color: '#15803d', fontFamily: 'monospace' }}>
+                          {passportModalSki.transferCode || '—'}
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'center', gap: '8px', marginTop: '10px', flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            disabled={!passportModalSki.transferCode}
+                            onClick={() => handleCopyTransferPin(passportModalSki.transferCode)}
+                            style={{ minHeight: '44px', background: passportCopiedPin ? '#dcfce7' : '#16a34a', color: passportCopiedPin ? '#15803d' : '#ffffff', border: 'none', padding: '7px 14px', borderRadius: '8px', fontWeight: '800', fontSize: '12px', cursor: passportModalSki.transferCode ? 'pointer' : 'not-allowed' }}
+                          >
+                            {passportCopiedPin ? '✓ PIN kopiert!' : '📋 Kopier PIN'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={passportTransferLoading}
+                            onClick={() => handleToggleTransfer(false)}
+                            style={{ minHeight: '44px', background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', padding: '7px 14px', borderRadius: '8px', fontWeight: '800', fontSize: '12px', cursor: 'pointer' }}
+                          >
+                            🛑 Deaktiver overføring
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={passportTransferLoading}
+                        onClick={() => handleToggleTransfer(true)}
+                        style={{ minHeight: '44px', background: '#16a34a', color: '#ffffff', border: 'none', padding: '10px 18px', borderRadius: '10px', fontWeight: '800', fontSize: '13px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px' }}
+                      >
+                        <span>🔑</span>
+                        <span>{passportTransferLoading ? 'Aktiverer...' : 'Aktiver eierskifte & lag engangskode'}</span>
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
 
@@ -3794,57 +4532,110 @@ export default function Home() {
                 <button onClick={() => setShowImportPassportModal(false)} style={{ background: '#f1f5f9', border: 'none', borderRadius: '8px', width: '32px', height: '32px', fontSize: '15px', cursor: 'pointer' }}>✕</button>
               </div>
 
-              <p style={{ margin: '0 0 16px 0', fontSize: '13px', color: '#475569', lineHeight: 1.5 }}>
-                Tast inn <strong>Ski-ID / delingslenke</strong> og den <strong>4-sifrede overføringskoden</strong> du har fått fra selger:
-              </p>
+              {isCloudMode ? (
+                <form onSubmit={handleClaimSkiCloud} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                  <p style={{ margin: 0, fontSize: '13px', color: '#475569', lineHeight: 1.5 }}>
+                    Lim inn <strong>engangskode (UUID)</strong> fra selger og velg hvilken løper som skal motta paret. Selgers rad arkiveres automatisk i skyen.
+                  </p>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '12px', fontWeight: '800', color: '#334155', marginBottom: '4px' }}>
+                      Engangskode (UUID fra selger)
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+                      value={claimCodeUuid}
+                      onChange={(e) => setClaimCodeUuid(e.target.value)}
+                      style={{ width: '100%', minHeight: '44px', padding: '10px 12px', borderRadius: '10px', border: '2px solid #86efac', fontSize: '13px', fontFamily: 'monospace', boxSizing: 'border-box' }}
+                    />
+                  </div>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '12px', fontWeight: '800', color: '#334155', marginBottom: '4px' }}>
+                      Mottaker-løper
+                    </label>
+                    <select
+                      value={claimAthleteId || activeMemberId}
+                      onChange={(e) => setClaimAthleteId(e.target.value)}
+                      style={{ width: '100%', minHeight: '44px', padding: '10px 12px', borderRadius: '10px', border: '1.5px solid #cbd5e1', fontSize: '13px', fontWeight: '700', boxSizing: 'border-box' }}
+                    >
+                      {members.map(m => (
+                        <option key={m.id} value={m.id}>{m.name} ({m.weightKg} kg)</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div style={{ display: 'flex', gap: '10px', marginTop: '6px' }}>
+                    <button
+                      type="submit"
+                      disabled={importLoading}
+                      style={{ flex: 1, minHeight: '44px', background: '#16a34a', color: '#ffffff', border: 'none', padding: '12px', borderRadius: '12px', fontWeight: '800', fontSize: '14px', cursor: importLoading ? 'wait' : 'pointer' }}
+                    >
+                      {importLoading ? 'Overtar...' : '✓ Overta skipar (claim_ski)'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowImportPassportModal(false)}
+                      style={{ minHeight: '44px', background: '#f1f5f9', color: '#475569', border: 'none', padding: '12px 16px', borderRadius: '12px', fontWeight: '700', fontSize: '13px', cursor: 'pointer' }}
+                    >
+                      Avbryt
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <>
+                  <p style={{ margin: '0 0 16px 0', fontSize: '13px', color: '#475569', lineHeight: 1.5 }}>
+                    Tast inn <strong>Ski-ID / delingslenke</strong> og den <strong>4-sifrede overføringskoden</strong> du har fått fra selger:
+                  </p>
 
-              <form onSubmit={handleClaimSkiDirect} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-                <div>
-                  <label style={{ display: 'block', fontSize: '12px', fontWeight: '800', color: '#334155', marginBottom: '4px' }}>
-                    Ski-ID eller delingslenke fra selger
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="F.eks. ski-1 eller https://.../ski/ski-1"
-                    value={importSkiId}
-                    onChange={(e) => setImportSkiId(e.target.value)}
-                    style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1.5px solid #cbd5e1', fontSize: '13px', boxSizing: 'border-box' }}
-                  />
-                </div>
+                  <form onSubmit={handleClaimSkiDirect} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                    <div>
+                      <label style={{ display: 'block', fontSize: '12px', fontWeight: '800', color: '#334155', marginBottom: '4px' }}>
+                        Ski-ID eller delingslenke fra selger
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        placeholder="F.eks. ski-1 eller https://.../ski/ski-1"
+                        value={importSkiId}
+                        onChange={(e) => setImportSkiId(e.target.value)}
+                        style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1.5px solid #cbd5e1', fontSize: '13px', boxSizing: 'border-box' }}
+                      />
+                    </div>
 
-                <div>
-                  <label style={{ display: 'block', fontSize: '12px', fontWeight: '800', color: '#334155', marginBottom: '4px' }}>
-                    4-sifret overføringskode (PIN fra selger)
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    maxLength={6}
-                    placeholder="F.eks. 4829"
-                    value={importPinCode}
-                    onChange={(e) => setImportPinCode(e.target.value)}
-                    style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '2px solid #86efac', fontSize: '18px', fontWeight: '900', textAlign: 'center', letterSpacing: '0.15em', boxSizing: 'border-box' }}
-                  />
-                </div>
+                    <div>
+                      <label style={{ display: 'block', fontSize: '12px', fontWeight: '800', color: '#334155', marginBottom: '4px' }}>
+                        4-sifret overføringskode (PIN fra selger)
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        maxLength={6}
+                        placeholder="F.eks. 4829"
+                        value={importPinCode}
+                        onChange={(e) => setImportPinCode(e.target.value)}
+                        style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '2px solid #86efac', fontSize: '18px', fontWeight: '900', textAlign: 'center', letterSpacing: '0.15em', boxSizing: 'border-box' }}
+                      />
+                    </div>
 
-                <div style={{ display: 'flex', gap: '10px', marginTop: '6px' }}>
-                  <button
-                    type="submit"
-                    disabled={importLoading}
-                    style={{ flex: 1, background: '#16a34a', color: '#ffffff', border: 'none', padding: '12px', borderRadius: '12px', fontWeight: '800', fontSize: '14px', cursor: importLoading ? 'wait' : 'pointer' }}
-                  >
-                    {importLoading ? 'Henter ski...' : '✓ Fullfør overtakelse'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowImportPassportModal(false)}
-                    style={{ background: '#f1f5f9', color: '#475569', border: 'none', padding: '12px 16px', borderRadius: '12px', fontWeight: '700', fontSize: '13px', cursor: 'pointer' }}
-                  >
-                    Avbryt
-                  </button>
-                </div>
-              </form>
+                    <div style={{ display: 'flex', gap: '10px', marginTop: '6px' }}>
+                      <button
+                        type="submit"
+                        disabled={importLoading}
+                        style={{ flex: 1, background: '#16a34a', color: '#ffffff', border: 'none', padding: '12px', borderRadius: '12px', fontWeight: '800', fontSize: '14px', cursor: importLoading ? 'wait' : 'pointer' }}
+                      >
+                        {importLoading ? 'Henter ski...' : '✓ Fullfør overtakelse'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowImportPassportModal(false)}
+                        style={{ background: '#f1f5f9', color: '#475569', border: 'none', padding: '12px 16px', borderRadius: '12px', fontWeight: '700', fontSize: '13px', cursor: 'pointer' }}
+                      >
+                        Avbryt
+                      </button>
+                    </div>
+                  </form>
+                </>
+              )}
 
               {/* FALLBACK: JSON KOPI-IMPORT */}
               <div style={{ marginTop: '16px', paddingTop: '14px', borderTop: '1px solid #e2e8f0' }}>
@@ -3872,6 +4663,49 @@ export default function Home() {
                 </details>
               </div>
 
+            </div>
+          </div>
+        )}
+
+        {/* MODAL FOR SYNK-KONFLIKTLØSNING */}
+        {showConflictModal && syncConflicts.length > 0 && (
+          <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.65)', zIndex: 100000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}>
+            <div style={{ background: '#ffffff', borderRadius: '22px', padding: '22px', maxWidth: '500px', width: '100%', maxHeight: '85vh', overflowY: 'auto', border: '2px solid #dc2626' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+                <h3 style={{ margin: 0, fontSize: '18px', fontWeight: '900', color: '#b91c1c' }}>
+                  Synkroniseringskonflikter ({syncConflicts.length})
+                </h3>
+                <button type="button" onClick={() => setShowConflictModal(false)} style={{ minHeight: '36px', minWidth: '36px', background: '#f1f5f9', border: 'none', borderRadius: '8px', cursor: 'pointer', fontWeight: 'bold' }}>✕</button>
+              </div>
+              <p style={{ margin: '0 0 12px 0', fontSize: '12px', color: '#475569' }}>
+                Disse radene ble endret på en annen enhet før din lagring. Velg hvilken versjon du vil beholde:
+              </p>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                {syncConflicts.map(c => (
+                  <div key={`${c.table}:${c.id}`} style={{ background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '12px', padding: '12px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    <div style={{ fontWeight: '800', fontSize: '13px', color: '#0f172a' }}>{c.label}</div>
+                    <div style={{ fontSize: '11px', color: '#64748b' }}>
+                      Tabell: {c.table} • Sky sist oppdatert: {c.remoteRow?.updated_at ? new Date(c.remoteRow.updated_at).toLocaleString('nb-NO') : 'slettet/ukjent'}
+                    </div>
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        onClick={() => handleResolveConflict(c, 'remote')}
+                        style={{ minHeight: '44px', flex: 1, background: '#0284c7', color: '#fff', border: 'none', borderRadius: '10px', padding: '8px 12px', fontWeight: '800', fontSize: '12px', cursor: 'pointer' }}
+                      >
+                        Bruk skyversjon
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleResolveConflict(c, 'local')}
+                        style={{ minHeight: '44px', flex: 1, background: '#ffffff', color: '#b91c1c', border: '1px solid #dc2626', borderRadius: '10px', padding: '8px 12px', fontWeight: '800', fontSize: '12px', cursor: 'pointer' }}
+                      >
+                        Behold lokal (overskriv)
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
             </div>
           </div>
         )}
@@ -5540,7 +6374,7 @@ export default function Home() {
               const nextNum = getNextSkiNumber(skis.filter(s => s.memberId === activeMemberId));
 
               handleAddSki({
-                id: "ski-" + Date.now(),
+                id: makeUuid(),
                 isDemo: false,
                 memberId: activeMemberId,
                 skiNumber: rawNum || nextNum,
