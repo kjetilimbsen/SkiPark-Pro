@@ -1709,6 +1709,22 @@ export default function Home() {
   const archivedMembers = members.filter(m => m.archived);
   const currentMember = activeMembers.find(m => m.id === activeMemberId) || getDefaultActiveMember(members) || { id: "", name: "Meg", weightKg: 75 };
   const isCloudMode = Boolean(supabase && isRealCloudUser(user));
+  const [usage,setUsage]=useState(null);
+  const [revision,refreshUsage]=useState(0);
+  useEffect(()=>{
+    if(!isCloudMode){setUsage(null);return;}
+    let active=true,seq=0;
+    async function record(){
+      if(document.hidden)return;
+      const n=++seq;
+      try{
+        const {data,error}=await supabase.rpc('park_usage',{connected:!!stravaConnected});
+        if(active && n===seq && !error)setUsage(data?{...data,owner:user.id,time:new Date().toLocaleTimeString('nb-NO')}:null);
+      }catch{}
+    }
+    record();document.addEventListener('visibilitychange',record);
+    return ()=>{active=false;document.removeEventListener('visibilitychange',record)};
+  },[isCloudMode,user?.id,stravaConnected,revision]);
 
   useEffect(() => { membersRef.current = members; }, [members]);
   useEffect(() => { skisRef.current = skis; }, [skis]);
@@ -6606,6 +6622,14 @@ export default function Home() {
               </button>
             </section>
 
+            {isCloudMode && usage?.owner===user.id && <details style={{background:'white',border:'1px solid #dbe5ea',borderRadius:18,padding:18,color:'#102b40'}}>
+              <summary style={{fontWeight:800,cursor:'pointer'}}>Statistikk · SkiPark Pro</summary>
+              <p style={{fontSize:13}}>Kun for deg. Din konto er utelatt.</p>
+              <div style={{background:'#e6faf5',borderRadius:12,padding:14}}><strong style={{fontSize:22}}>{usage.first} av {usage.accounts}</strong> kontoer har ski</div>
+              {Object.entries({'Nye i dag':usage.today,'Nye siste 7 dager':usage.week,'Nye siste 30 dager':usage.month,'Aktive i dag':usage.dau,'Aktive siste 7 dager':usage.wau,'Tilbake innen én uke':usage.returning,'Kontoer med flere par':usage.multi,'Løpere':usage.athletes,'Skipar':usage.pairs,...usage.disc,'Turlogger':usage.trips,'Prepp':usage.prep,'Strava tilkoblet siste 7 dager':usage.strava}).map(([label,value])=><div key={label} style={{display:'flex',justifyContent:'space-between',padding:'9px 0',fontSize:14,borderBottom:'1px solid #edf1f4'}}>{label}<strong>{value??0}</strong></div>)}
+              <p style={{fontSize:12}}>Aktivitet måles fra 24. desember 2026 når innloggede åpner appen. Oppdatert {usage.time}</p>
+              <button type="button" onClick={()=>refreshUsage(v=>v+1)} style={{padding:10,borderRadius:10,border:0,background:'#102b40',color:'white'}}>Oppdater statistikk</button>
+            </details>}
             <PWAProfileInstallCard pwa={pwa} />
           </div>
         )}
