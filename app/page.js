@@ -1506,7 +1506,7 @@ function MountainToday({ pairs, discipline, open, register, temp }) {
     return {s, score:match ? 2 : fit ? 1 : 0, reason:match ? 'Matcher registrert underlag' : 'Basert på kategori ' + s.alpineCategory};
   }).sort((a,b)=>b.score-a.score);
   return <>
-    {discipline==='Topptur' && <a href="https://www.varsom.no/snoskred/" target="_blank" rel="noopener noreferrer" style={{...button,display:'flex',alignItems:'center',justifyContent:'center'}}>Se snøskredvarsel på Varsom ↗</a>}
+
     <section style={card}>
       <strong>Underlag i dag</strong>
       <div style={{display:'grid',gridTemplateColumns:'repeat(2, minmax(0,1fr))',gap:6}}>{['Preparert','Hardt','Isete','Løst'].map(x=><button key={x} type="button" aria-pressed={surface===x} style={{...button,background:surface===x?'#0c2941':'white',color:surface===x?'white':'#0c2941'}} onClick={()=>setSurface(surface===x?'':x)}>{x}</button>)}</div>
@@ -1535,6 +1535,42 @@ function SkiDisciplinesLine() {
 
 function SponsorCredit({compact=false}) {
   return <div style={{textAlign:compact?'left':'center',fontSize:compact?10:12,lineHeight:1.4,color:'#64748b',whiteSpace:'nowrap',margin:compact?'2px 0 0':'-4px 0 14px'}}>powered by <strong style={{color:'#475569',fontWeight:650}}>Club7sjøen</strong></div>;
+}
+
+function LocalSnow({spot,tour,xc,apply,current}) {
+ const [warning,W]=useState(null),[rows,R]=useState(null),[tick,T]=useState(0);
+ const lat=+Number(spot.lat).toFixed(3),lon=+Number(spot.lon).toFixed(3);
+ const day=new Date().toLocaleDateString('sv-SE',{timeZone:'Europe/Oslo'});
+ useEffect(()=>{
+  let live=true;const ctrl=new AbortController();const limit=setTimeout(()=>ctrl.abort(),15000);
+  const refresh=()=>{if(!document.hidden)T(n=>n+1)};
+  const timer=setInterval(refresh,900000);const midnight=setInterval(()=>{if(new Date().toLocaleDateString('sv-SE',{timeZone:'Europe/Oslo'})!==day){W(null);T(n=>n+1)}},30000);document.addEventListener('visibilitychange',refresh);
+  async function read(url,opts={}){const res=await fetch(url,{...opts,cache:'no-store',signal:ctrl.signal});if(!res.ok)throw Error();const a=await res.json();if(!Array.isArray(a))throw Error();return a}
+  W(null);R(null);
+  if(tour)read('https://api01.nve.no/hydrology/forecast/avalanche/v6.3.2/api/AvalancheWarningByCoordinates/Detail/'+[lat,lon,1,day,day].join('/')).then(a=>{if(live)W(a.find(x=>x.ValidFrom?.startsWith(day)&&x.ValidTo?.slice(0,10)>=day&&x.RegionName&&+x.DangerLevel>=1&&+x.DangerLevel<=5)||false)}).catch(()=>live&&W(false));
+  const dx=15/(111*Math.cos(lat*Math.PI/180));
+  read('https://api.regobs.no/v5/Search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({SelectedGeoHazards:[10],LangKey:1,FromDtObsTime:new Date(Date.now()-48*3600000).toISOString(),NumberOfRecords:40,Extent:{TopLeft:{Latitude:lat+.14,Longitude:lon-dx},BottomRight:{Latitude:lat-.14,Longitude:lon+dx}}})}).then(a=>{
+   const data=a.map(x=>{const p=x.ObsLocation||{},s=x.SnowSurfaceObservation||{},time=Date.parse(x.DtObsTime),km=111.2*Math.hypot(lat-p.Latitude,(lon-p.Longitude)*Math.cos(lat*Math.PI/180));
+   const surface=[s.SnowSurfaceName,s.SurfaceWaterContentName].filter(v=>v&&v!=='Ikke observert').join(' · ');
+   const id=/våt|sørpe|slaps/i.test(surface)?'vat':/skare|islag/i.test(surface)?'is':/nysnø/i.test(surface)?'nysno':/grovkorn|smelteform/i.test(surface)?'omdannet':/finkorn/i.test(surface)?'finkornet':'';
+   return {time,km,surface,id,height:p.Height,reg:x.RegId}}).filter(x=>x.surface&&x.km<=15&&x.time<=Date.now()&&Date.now()-x.time<=48*3600000).sort((a,b)=>b.time-a.time).slice(0,3);if(live)R(data)
+  }).catch(()=>live&&R(false));
+  return ()=>{live=false;ctrl.abort();clearTimeout(limit);clearInterval(midnight);clearInterval(timer);document.removeEventListener('visibilitychange',refresh)}
+ },[lat,lon,tour,tick,day]);
+ const link='https://www.varsom.no/snoskred/'+(warning?'varsling/varsel/'+encodeURIComponent(warning.RegionName)+'/'+day:'');
+ const card={background:'#fff',border:'1px solid #dce6eb',borderRadius:16,padding:15,fontSize:14,lineHeight:1.5,color:'#102c42'};
+ return <>{tour&&<section style={{...card,borderLeft:'4px solid #b45309'}}><strong>Regionalt snøskredvarsel · {warning?.RegionName||spot.name}</strong>
+ {warning?<><h3 style={{margin:'6px 0'}}>Faregrad {warning.DangerLevelName}</h3><small>Gjelder {day} · Publisert {warning.PublishTime?.slice(0,16).replace('T',' ')}</small>
+ <p>{warning.MainText}</p>{warning.EmergencyWarning&&<strong>{warning.EmergencyWarning}</strong>}
+ {warning.AvalancheProblems?.map((p,i)=><div key={i}>• {p.AvalancheProblemTypeName}</div>)}
+ <details><summary>Skredfare og snødekke</summary><p>{warning.AvalancheDanger}</p><p>{warning.SnowSurface}</p></details>
+ <p>Utdrag for hele regionen. Les hele varselet og vurder terrenget lokalt før turen.</p></>:<p>{warning===null?'Henter dagens varsel …':'Dagens varsel er utilgjengelig. Skredfaren er ukjent.'}</p>}
+ <a href={link} target="_blank" rel="noopener noreferrer">{warning?"Les hele varselet på Varsom ↗":"Sjekk Varsom ↗"}</a><div><small>Varsler fra Snøskredvarslingen i Norge og www.varsom.no</small></div></section>}
+ <details style={card}><summary style={{cursor:'pointer',fontWeight:750}}>Snø ved {spot.name} · {rows===null?'Henter …':rows===false?'Utilgjengelig':rows.length?rows.length+(rows.length===1?' observasjon':' observasjoner'):'Ingen ferske data'}</summary>
+ <p>Regobs · siste 48 timer innen 15 km. Forhold i fjellet kan avvike fra preparerte spor.</p>
+ {rows&&rows.map(x=><div key={x.reg} style={{borderTop:'1px solid #e1eaed',padding:'10px 0'}}><b>{x.surface}</b><div>{x.km.toFixed(1)} km unna {x.height!=null?'· '+x.height+' moh.':''}</div><a target="_blank" rel="noopener noreferrer" href={'https://www.regobs.no/registration/'+x.reg}>{new Date(x.time).toLocaleString('nb-NO',{dateStyle:'short',timeStyle:'short',timeZone:'Europe/Oslo'})} ↗</a>
+ {xc&&x.id&&x.km<=5&&Date.now()-x.time<12*3600000&&<div><small>Stemmer det med sporet ditt?</small><br/><button type="button" disabled={current===x.id} onClick={()=>{if(Date.now()-x.time<12*3600000)apply(x.id);else T(t=>t+1)}} style={{padding:10,borderRadius:10,background:'#def6ef',border:0,color:'#065f56'}}>{current===x.id?'Valgt':'Bruk for ski og smøring'} · {CONDITION_GROUPS.find(g=>g.key==='snow').options.find(o=>o.id===x.id)?.label}</button></div>}</div>)}
+ <a href="https://www.regobs.no/" target="_blank" rel="noopener noreferrer">Varsom Regobs ↗</a> · <button type="button" onClick={()=>T(t=>t+1)}>Oppdater</button></details></>
 }
 
 export default function Home() {
@@ -1634,12 +1670,14 @@ export default function Home() {
   const [sortBy, setSortBy] = useState("number");
   const [recommenderStyle, setRecommenderStyle] = useState("Alle");
   const [todaySnowType, setTodaySnowType] = useState("");
+
   const [todayTrack, setTodayTrack] = useState("");
   const [todayPrefs,setTodayPrefs]=useState({});
 
   // Yr Steder
   const [spots, setSpots] = useState(DEFAULT_SPOTS);
   const [selectedSpot, setSelectedSpot] = useState(DEFAULT_SPOTS[0]);
+  useEffect(()=>{setTodaySnowType('');setTodayTrack('')},[selectedSpot?.lat,selectedSpot?.lon]);
   const [showSpotModal, setShowSpotModal] = useState(false);
   const [spotSearchQuery, setSpotSearchQuery] = useState("");
   const [spotSearchResults, setSpotSearchResults] = useState([]);
@@ -3879,6 +3917,12 @@ export default function Home() {
     ? memberCrossCountrySkis.filter(s => s.type === "Skate").sort((a, b) => (b.matchScore ?? 0) - (a.matchScore ?? 0))[0]
     : null;
   const waxAdvice = getWaxAdvice(isWeatherReady ? weatherData?.temp : null, isWeatherReady ? weatherData?.humidity : null, bestSki?.type || "Klassisk");
+  if(isWeatherReady && todaySnowType){
+    const structure={vat:'Våt snø · prøv grovere struktur for drenering.',is:'Skare · velg en slitesterk glider.',nysno:'Nysnø · prøv fin struktur dersom snøen er tørr.',omdannet:'Omdannet snø · vurder grovere struktur ved fuktighet.',finkornet:'Finkornet tørr snø · prøv fin struktur.'}[todaySnowType];
+    if(structure) waxAdvice.glide=waxAdvice.glide.split(/ \+ |\. (?=Fin|Grov|0|1)/)[0]+' · '+structure;
+    if(bestSki?.type==='Klassisk' && todaySnowType==='is')waxAdvice.kick='Is og skare · prøv et tynt lag isklister tilpasset temperaturen.';
+    if(bestSki?.type==='Klassisk' && todaySnowType==='vat')waxAdvice.kick='Våt snø · prøv våtklister ved grove korn. Test festet først.';
+  }
 
   const filteredFaqs = FAQ_ITEMS.filter(item => {
     const matchesCat = faqCategory === "all" || item.category === faqCategory;
@@ -5872,6 +5916,8 @@ export default function Home() {
         {view === "recommender" && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginTop: '12px', marginBottom: '20px' }}>
 
+            {selectedSpot && <LocalSnow key={[selectedSpot.lat,selectedSpot.lon,dayDisc?.id].join(':')} spot={selectedSpot} tour={dayDisc?.id==='topptur'} xc={!mountain} current={todaySnowType} apply={setTodaySnowType}/>}
+            {!selectedSpot&&dayDisc?.id==='topptur'&&<a href="https://www.varsom.no/snoskred/">Velg sted for skredvarsel eller åpne Varsom ↗</a>}
             {mountain ? <MountainToday key={prefKey+dayDisc.id} pairs={dayPairs} discipline={getDisciplineLabel(dayDisc.id)} temp={isWeatherReady ? weatherData?.temp : null} open={id=>{setSelectedSkiId(id);setView('detail')}} register={(id,date)=>persistSkis(skis.map(s=>s.id!==id || (s.maintenanceLog||[]).some(x=>x.type==='Skidag / Notat' && x.date===date) ? s : {...s,skiDays:(Number(s.skiDays)||0)+1,maintenanceLog:[{date,type:'Skidag / Notat',title:'Skidag'},...(s.maintenanceLog||[])]}))} /> : <>
             {/* STILART-FILTER */}
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '6px', background: '#f1f5f9', padding: '4px', borderRadius: '14px' }}>
