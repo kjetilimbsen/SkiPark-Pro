@@ -37,7 +37,19 @@ export async function GET(req) {
     const rawActivities = await stravaRes.json();
 
     // Formater aktiviteter for SkiPark Pro
-    const activities = (rawActivities || []).map(act => {
+    const snow = (rawActivities || []).filter(x => ['NordicSki','AlpineSki','BackcountrySki'].includes(x.sport_type || x.type));
+    // Only fetch missing descriptions for the five newest ski activities. Never forward the full text.
+    const tagsOf = text => String(text || '').match(/#[\p{L}\p{N}_-]+/gu) || [];
+    const activities = await Promise.all(snow.map(async (act,index) => {
+      let description = act.description;
+      if(index < 5 && !description && /^\d+$/.test(String(act.id))) {
+        try {
+          const details = await fetch('https://www.strava.com/api/v3/activities/'+act.id, {cache:'no-store',signal:AbortSignal.timeout(3500),headers:{
+        'Authorization': `Bearer ${token}`
+          }});
+          if(details.ok) description = (await details.json()).description;
+        } catch { /* A title-only match or manual selection remains available. */ }
+      }
       const distanceKm = Math.round((act.distance / 1000) * 10) / 10;
       const startDate = act.start_date_local ? act.start_date_local.split('T')[0] : '';
       const movingTimeMinutes = Math.round(act.moving_time / 60);
@@ -45,13 +57,14 @@ export async function GET(req) {
       return {
         id: `strava-${act.id}`,
         title: act.name,
+        tags: tagsOf(description),
         distanceKm,
         type: act.sport_type || act.type || 'Ski',
         date: startDate || 'Nylig',
         movingTimeMinutes,
         elevationGain: Math.round(act.total_elevation_gain || 0)
       };
-    });
+    }));
 
     return NextResponse.json({
       activities,

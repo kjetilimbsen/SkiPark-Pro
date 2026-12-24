@@ -3446,19 +3446,33 @@ export default function Home() {
     processIncomingActivities(demoActivities, true);
   };
 
+  const skiSport = {NordicSki:'langrenn',AlpineSki:'alpint',BackcountrySki:'topptur'};
+  const normalizeTag = x=>String(x||'').normalize('NFC').trim().replace(/^#+/,'').toLowerCase();
+  const logTitle = act=>'Strava: '+act.title+' (+'+act.distanceKm+' km)';
+  const alreadyLogged = (list,act)=>list.some(s=>(s.maintenanceLog||[]).some(x=>x.stravaActivityId===act.id || (!x.stravaActivityId && x.title===logTitle(act))));
+  const ignoredKey = 'skipark.ignored.' + JSON.stringify([user?.id,activeMemberId]);
+  const ignoredTrips = ()=>{try{return new Set(JSON.parse(localStorage.getItem(ignoredKey)||'[]'))}catch{return new Set()}};
+  const ignoreTrip = act=>{const ids=ignoredTrips();ids.add(act.id);try{localStorage.setItem(ignoredKey,JSON.stringify([...ids]))}catch{}setUnassignedActivities(prev=>prev.filter(x=>x.id!==act.id))};
   const processIncomingActivities = (activities, isDemo = false) => {
-    let matchedCount = 0;
-    let tempSkis = [...skis];
-    const unassigned = [];
+    let matchedCount=0, tempSkis=[...skis];
+    const unassigned=[], ignored=ignoredTrips();
+    activities.forEach(act=>{
+      if(!skiSport[act.type] || ignored.has(act.id) || alreadyLogged(tempSkis,act))return;
+      const tags=new Set([...(String(act.title||'').normalize('NFC').match(/#[\p{L}\p{N}_-]+/gu)||[]),...(act.tags||[])].map(normalizeTag));
+      const matches=memberSkis.filter(s=>getSkiDiscipline(s)===skiSport[act.type] && normalizeTag(s.tag) && tags.has(normalizeTag(s.tag)));
+      const matchedSki=matches.length===1 ? matches[0] : null;
 
-    activities.forEach(act => {
-      const lowerTitle = act.title.toLowerCase();
-      // Match på tag med eller uten # (f.eks. #speedmax eller speedmax)
-      const matchedSki = tempSkis.find(s => {
-        if (!s.tag) return false;
-        const rawTag = s.tag.toLowerCase().replace(/^#/, '');
-        return lowerTitle.includes(`#${rawTag}`) || lowerTitle.includes(rawTag);
-      });
+
+
+
+
+
+
+
+
+
+
+
 
       if (matchedSki) {
         tempSkis = tempSkis.map(s => s.id === matchedSki.id ? {
@@ -3468,7 +3482,7 @@ export default function Home() {
             { 
               date: act.date || new Date().toISOString().split("T")[0], 
               title: `Strava: ${act.title} (+${act.distanceKm} km)`, 
-              type: "Økt" 
+              type: "Økt", stravaActivityId: act.id
             },
             ...(s.maintenanceLog || [])
           ]
@@ -3479,11 +3493,11 @@ export default function Home() {
       }
     });
 
-    persistSkis(tempSkis);
+    if(matchedCount) persistSkis(tempSkis);
     setUnassignedActivities(unassigned);
 
     const modeText = isDemo ? "Demosynkronisering fullført!" : "Ekte Strava-synkronisering fullført!";
-    alert(`${modeText}\n• ${matchedCount} økter matchet automatisk via #tag.\n• ${unassigned.length} økter manglet tag og kan fordeles manuelt nedenfor.`);
+    alert(modeText + "\nKoblet automatisk: " + matchedCount + "\nTil gjennomgang: " + unassigned.length);
   };
 
   const handleSyncStravaActivities = async () => {
@@ -3523,7 +3537,7 @@ export default function Home() {
       const realActivities = data.activities || [];
 
       if (realActivities.length === 0) {
-        alert("Ingen nye skiøkter funnet på din Strava-profil de siste ukene.");
+        setUnassignedActivities([]); alert("Ingen skiturer blant de 40 siste aktivitetene.");
         return;
       }
 
@@ -3536,11 +3550,12 @@ export default function Home() {
   };
 
   const handleAssignActivity = (act, targetSkiId) => {
+    if(alreadyLogged(skis,act))return;
     const updated = skis.map(s => s.id === targetSkiId ? {
       ...s,
       stravaKm: Math.round(((s.stravaKm || 0) + act.distanceKm) * 10) / 10,
       maintenanceLog: [
-        { date: new Date().toISOString().split("T")[0], title: `Strava: ${act.title} (+${act.distanceKm} km)`, type: "Økt" },
+        { date: act.date, title: logTitle(act), type: "Økt", stravaActivityId: act.id },
         ...(s.maintenanceLog || [])
       ]
     } : s);
@@ -4506,14 +4521,15 @@ export default function Home() {
           <div style={{ background: '#ffffff', border: '2px solid #f59e0b', borderRadius: '16px', padding: '18px 22px', marginTop: '16px' }}>
             <h4 style={{ margin: '0 0 8px 0', fontSize: '15px', fontWeight: '800', color: '#92400e', display: 'flex', alignItems: 'center', gap: '6px' }}>
               <AlertTriangle size={16} color="#d97706" />
-              Ufordelte Strava-turer (mangler #kode)
+              Skiturer uten valgt skipar ({unassignedActivities.length})
             </h4>
+            <button type="button" style={{minHeight:44,padding:'0 16px',marginBottom:8}} onClick={()=>setUnassignedActivities([])}>Lukk uten å koble</button>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
               {unassignedActivities.map(act => (
-                <div key={act.id} style={{ background: '#fffbeb', padding: '10px 14px', borderRadius: '10px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div key={act.id} style={{background:'#f1f5f9',padding:12,borderRadius:12,overflowWrap:'anywhere'}}>
                   <span style={{ fontWeight: '700', fontSize: '14px' }}>{act.title} ({act.distanceKm} km)</span>
-                  <div style={{ display: 'flex', gap: '6px' }}>
-                    {memberSkis.map(ski => (
+                  <div style={{display:'flex',flexWrap:'wrap',gap:6,marginTop:8}}>
+                    {memberSkis.filter(s=>getSkiDiscipline(s)===skiSport[act.type]).map(ski => (
                       <button
                         key={ski.id}
                         onClick={() => handleAssignActivity(act, ski.id)}
@@ -4522,6 +4538,7 @@ export default function Home() {
                         Bruk {ski.brand} ({ski.tag || ski.type})
                       </button>
                     ))}
+                    <button type="button" style={{minHeight:44,padding:'0 12px'}} onClick={()=>ignoreTrip(act)}>Ignorer tur</button>
                   </div>
                 </div>
               ))}
