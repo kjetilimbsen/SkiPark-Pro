@@ -1533,8 +1533,8 @@ function SkiDisciplinesLine() {
   return <div style={{textAlign:'center',color:'#0f766e',fontSize:14,fontWeight:750,lineHeight:1.6}}>Langrenn · Alpint · Topptur</div>;
 }
 
-function SponsorCredit() {
-  return <div style={{textAlign:'center',fontSize:13,color:'#475569',margin:'16px auto 4px',paddingTop:12,borderTop:'1px solid #e2e8f0',width:'100%'}}>powered by <strong style={{color:'#0f766e',fontWeight:800}}>club7sjøen</strong></div>;
+function SponsorCredit({compact=false}) {
+  return <div style={{textAlign:compact?'left':'center',fontSize:compact?10:12,lineHeight:1.4,color:'#64748b',whiteSpace:'nowrap',margin:compact?'2px 0 0':'-4px 0 14px'}}>powered by <strong style={{color:'#475569',fontWeight:650}}>Club7sjøen</strong></div>;
 }
 
 export default function Home() {
@@ -3701,6 +3701,7 @@ export default function Home() {
           <h1 style={{ fontSize: '28px', fontWeight: '800', margin: '0 0 8px 0', letterSpacing: '-0.02em' }}>
             SkiPark <span style={{ color: '#0284c7' }}>Pro</span>
           </h1>
+          <SponsorCredit />
           <SkiDisciplinesLine />
           <p style={{ fontSize: 14, color: '#475569', margin: '10px 0 22px', lineHeight: 1.5 }}>
             Samle familiens ski, logg vedlikehold og finn riktig par til dagens føre.
@@ -3776,7 +3777,6 @@ export default function Home() {
               </button>
             )}
           </div>
-          <SponsorCredit />
         </div>
       </div>
     );
@@ -3931,12 +3931,13 @@ export default function Home() {
 
         {/* KOMPAKT TOPP-BAR: LOGO + ENKEL LØPERVELGER */}
         <header style={{ background: '#ffffff', borderRadius: '18px', padding: '10px 14px', border: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', minWidth: 0 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 }}>
             <RacingSkiLogo size={36} />
             <div style={{ minWidth: 0 }}>
               <h1 style={{ fontSize: '18px', fontWeight: '800', margin: 0, lineHeight: 1.15, whiteSpace: 'nowrap' }}>
                 SkiPark <span style={{ color: '#0284c7' }}>Pro</span>
               </h1>
+              <SponsorCredit compact />
             </div>
           </div>
 
@@ -6589,7 +6590,6 @@ export default function Home() {
             </section>
 
             <PWAProfileInstallCard pwa={pwa} />
-            <SponsorCredit />
           </div>
         )}
 
