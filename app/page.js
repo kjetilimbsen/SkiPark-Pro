@@ -1488,6 +1488,47 @@ function compressImage(file, maxWidth = 1200, maxHeight = 1200, quality = 0.8) {
   });
 }
 
+function TrackStats({ski}) {
+  const log = ski.maintenanceLog || [];
+  const days = new Set(log.filter(x=>x.date && ['Økt','Erfaring per tur'].includes(x.type)).map(x=>String(x.date).slice(0,10)));
+  const prep = log.filter(x=>x.date && ['Glider / Feste','Håndstruktur','Slip'].includes(x.type)).map(x=>String(x.date)).sort().pop();
+  return <p style={{fontSize:13,margin:'8px 0'}}>Loggede skidager: {days.size} · Siste prepp: {prep || 'Ikke registrert'}</p>;
+}
+function MountainToday({ pairs, discipline, open, register, temp }) {
+  const [surface, setSurface] = useState('');
+  const date = new Date().toLocaleDateString('sv-SE');
+  const button = {minHeight:44, borderRadius:12, border:'1px solid #cbd5e1', fontWeight:700, background:'white', color:'#0c2941', padding:'8px 10px', cursor:'pointer'};
+  const card = {padding:16, background:'white', borderRadius:18, border:'1px solid #dbe5eb', display:'grid', gap:12, minWidth:0, overflowWrap:'anywhere'};
+  const ranked = pairs.map(s => {
+    const match = surface && (String(s.preferredSurface || '').toLowerCase().includes(surface.toLowerCase()) || (surface==='Løst' && /pudder|løssnø/.test(String(s.preferredSurface).toLowerCase())));
+    const category = surface==='Løst' ? /freeride/i : surface==='Preparert' ? /^(SL|GS|allmountain)$/i : surface==='Hardt' ? /^(SL|GS)$/i : null;
+    const fit = category?.test(s.alpineCategory || '');
+    return {s, score:match ? 2 : fit ? 1 : 0, reason:match ? 'Matcher registrert underlag' : 'Basert på kategori ' + s.alpineCategory};
+  }).sort((a,b)=>b.score-a.score);
+  return <>
+    {discipline==='Topptur' && <a href="https://www.varsom.no/snoskred/" target="_blank" rel="noopener noreferrer" style={{...button,display:'flex',alignItems:'center',justifyContent:'center'}}>Se snøskredvarsel på Varsom ↗</a>}
+    <section style={card}>
+      <strong>Underlag i dag</strong>
+      <div style={{display:'grid',gridTemplateColumns:'repeat(2, minmax(0,1fr))',gap:6}}>{['Preparert','Hardt','Isete','Løst'].map(x=><button key={x} type="button" aria-pressed={surface===x} style={{...button,background:surface===x?'#0c2941':'white',color:surface===x?'white':'#0c2941'}} onClick={()=>setSurface(surface===x?'':x)}>{x}</button>)}</div>
+      {Number.isFinite(temp) && <div style={{fontSize:14}}><b>Glider · </b>{getWaxAdvice(temp, null, 'Skate').glide.split('.')[0]}</div>}
+    </section>
+    {ranked.map(({s,score,reason})=>{
+      const logs=(s.maintenanceLog || []).filter(x=>x.date && x.date<=date).sort((a,b)=>b.date.localeCompare(a.date));
+      const days=new Set(logs.filter(x=>x.type==='Skidag / Notat').map(x=>x.date));
+      const prep=logs.find(x=>['Gliding','Kantarbeid','Slip'].includes(x.type));
+      const since=type=>{const last=logs.find(x=>x.type===type); return last ? [...days].filter(d=>d>last.date).length : 'Ukjent'};
+      return <article key={s.id} style={card}>
+        {pairs.length>1 && score>0 && score===ranked[0].score && <strong style={{fontSize:13,color:'#0f766e'}}>Forslag · {reason}</strong>}
+        <div><small>{discipline} · {s.skiNumber}</small><h3 style={{margin:'4px 0'}}>{s.brand} {s.model}</h3></div>
+        <div style={{fontSize:14}}>Siste prepp · {prep ? prep.type+' '+prep.date : 'Ikke registrert'}</div>
+        <div style={{display:'grid',gap:6,background:'#f1f5f9',padding:12,borderRadius:12,fontSize:13}}><b>{s.skiDays || 0} skidager</b>{['Gliding','Kantarbeid'].map(type=><div key={type}>Loggede dager siden {type.toLowerCase()} · {since(type)}</div>)}</div>
+        <button type="button" disabled={days.has(date)} style={{...button,background:days.has(date)?'#e0f2f1':'#0c2941',color:days.has(date)?'#115e59':'white'}} onClick={()=>register(s.id,date)}>{days.has(date)?'Skidag registrert i dag':'Registrer dagens skidag'}</button>
+        <button type="button" style={button} onClick={()=>open(s.id)}>Se skikort</button>
+      </article>;
+    })}
+  </>;
+}
+
 export default function Home() {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -1586,6 +1627,7 @@ export default function Home() {
   const [recommenderStyle, setRecommenderStyle] = useState("Alle");
   const [todaySnowType, setTodaySnowType] = useState("");
   const [todayTrack, setTodayTrack] = useState("");
+  const [todayPrefs,setTodayPrefs]=useState({});
 
   // Yr Steder
   const [spots, setSpots] = useState(DEFAULT_SPOTS);
@@ -3744,6 +3786,13 @@ export default function Home() {
   const memberDisciplines = Array.from(new Set(memberSkis.map(getSkiDiscipline)));
   const hasMultipleDisciplines = memberDisciplines.length > 1;
   const memberCrossCountrySkis = memberSkisWithScore.filter(isCrossCountrySki);
+  const prefKey='skipark.today.'+JSON.stringify([user?.id || 'demo',activeMemberId]);
+  let chosenDisc=todayPrefs[prefKey];
+  if (!chosenDisc && typeof window!=='undefined') {try {chosenDisc=localStorage.getItem(prefKey)} catch {}}
+  const dayOptions=DISCIPLINES.filter(d=>memberDisciplines.includes(d.id));
+  const dayDisc=dayOptions.find(d=>d.id===chosenDisc) || dayOptions[0];
+  const dayPairs=memberSkis.filter(s=>getSkiDiscipline(s)===dayDisc?.id);
+  const mountain=dayPairs.length>0 && !isCrossCountrySki(dayPairs[0]);
 
   const searchedSkis = memberSkisWithScore.filter(s => {
     const disc = getSkiDiscipline(s);
@@ -5500,7 +5549,9 @@ export default function Home() {
           );
         })()}
 
-        {/* KOMPAKT STED/VÆR-BANNER (KUN I DAG) */}
+        {view==='recommender' && dayOptions.length>1 && <div role="group" aria-label="Disiplin i dag" style={{display:'flex',gap:4,background:'#e2e8f0',borderRadius:14,padding:4,marginTop:12}}>
+          {dayOptions.map(d=><button key={d.id} type="button" aria-pressed={dayDisc.id===d.id} style={{flex:1,minWidth:0,minHeight:44,padding:2,fontSize:13,fontWeight:750,border:0,borderRadius:11,background:dayDisc.id===d.id?'#0c2941':'transparent',color:dayDisc.id===d.id?'white':'#334155',cursor:'pointer'}} onClick={()=>{setTodayPrefs(prev=>({...prev,[prefKey]:d.id}));try{localStorage.setItem(prefKey,d.id)}catch{}}}>{getDisciplineLabel(d.id)}</button>)}
+        </div>}
         {view === "recommender" && (
           <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '18px', padding: '12px 14px', marginTop: '12px', boxShadow: '0 2px 8px rgba(15, 23, 42, 0.04)' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
@@ -5777,10 +5828,11 @@ export default function Home() {
         {view === "recommender" && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginTop: '12px', marginBottom: '20px' }}>
 
+            {mountain ? <MountainToday key={prefKey+dayDisc.id} pairs={dayPairs} discipline={getDisciplineLabel(dayDisc.id)} temp={isWeatherReady ? weatherData?.temp : null} open={id=>{setSelectedSkiId(id);setView('detail')}} register={(id,date)=>persistSkis(skis.map(s=>s.id!==id || (s.maintenanceLog||[]).some(x=>x.type==='Skidag / Notat' && x.date===date) ? s : {...s,skiDays:(Number(s.skiDays)||0)+1,maintenanceLog:[{date,type:'Skidag / Notat',title:'Skidag'},...(s.maintenanceLog||[])]}))} /> : <>
             {/* STILART-FILTER */}
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '6px', background: '#f1f5f9', padding: '4px', borderRadius: '14px' }}>
               {[
-                { id: "Alle", label: `Alle (${memberSkisWithScore.length})` },
+                { id: "Alle", label: `Alle (${memberCrossCountrySkis.length})` },
                 { id: "Klassisk", label: "Klassisk" },
                 { id: "Skate", label: "Skøyting" }
               ].map(tab => (
@@ -5905,6 +5957,7 @@ export default function Home() {
                   <span style={{ background: '#0f172a', color: '#38bdf8', padding: '2px 8px', borderRadius: '6px', fontSize: '13px' }}>{bestSki.skiNumber || '#01'}</span>
                   <span>{bestSki.brand} {bestSki.model}</span>
                 </h2>
+                    <TrackStats ski={bestSki} />
                 <div style={{ marginTop: '8px', fontSize: '13px', color: '#475569', display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
                   <span>{bestSki.type}</span>
                   <span>• {bestSki.lengthCm ? `${bestSki.lengthCm} cm` : 'Lengde ikke oppgitt'}</span>
@@ -5939,6 +5992,7 @@ export default function Home() {
                       <span>{bestSki.brand} {bestSki.model}</span>
                       <span style={{ fontSize: '13px', color: '#94a3b8', fontWeight: '700' }}>{bestSki.skiNumber}</span>
                     </h2>
+                    <TrackStats ski={bestSki} />
                     <div style={{ marginTop: '6px', fontSize: '12px', color: '#cbd5e1', display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
                       <span>{bestSki.type}</span>
                       <span>• {bestSki.lengthCm ? `${bestSki.lengthCm} cm` : 'Lengde ikke oppgitt'}</span>
@@ -6074,7 +6128,7 @@ export default function Home() {
                 </div>
               </div>
             )}
-
+            </>}
           </div>
         )}
 
