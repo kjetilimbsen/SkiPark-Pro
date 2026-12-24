@@ -1529,6 +1529,14 @@ function MountainToday({ pairs, discipline, open, register, temp }) {
   </>;
 }
 
+function SkiDisciplinesLine() {
+  return <div style={{textAlign:'center',color:'#0f766e',fontSize:14,fontWeight:750,lineHeight:1.6}}>Langrenn · Alpint · Topptur</div>;
+}
+
+function SponsorCredit() {
+  return <div style={{textAlign:'center',fontSize:13,color:'#475569',margin:'16px auto 4px',paddingTop:12,borderTop:'1px solid #e2e8f0',width:'100%'}}>powered by <strong style={{color:'#0f766e',fontWeight:800}}>club7sjøen</strong></div>;
+}
+
 export default function Home() {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -3686,15 +3694,16 @@ export default function Home() {
           <OfflineStatusBanner isOnline={pwa.isOnline} hasVerifiedLocalBackup={false} />
           <PWAInstallTip pwa={pwa} />
         </div>
-        <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', padding: '40px 32px', borderRadius: '24px', maxWidth: '440px', width: '100%', textAlign: 'center', boxShadow: '0 20px 40px -15px rgba(2, 132, 199, 0.12)' }}>
+        <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', boxSizing: 'border-box', padding: '28px clamp(14px, 5vw, 32px)', borderRadius: '24px', maxWidth: '440px', width: '100%', textAlign: 'center', boxShadow: '0 20px 40px -15px rgba(2, 132, 199, 0.12)' }}>
           <div style={{ display: 'flex', justifyContent: 'center', marginBottom: '18px' }}>
             <RacingSkiLogo size={78} />
           </div>
           <h1 style={{ fontSize: '28px', fontWeight: '800', margin: '0 0 8px 0', letterSpacing: '-0.02em' }}>
             SkiPark <span style={{ color: '#0284c7' }}>Pro</span>
           </h1>
-          <p style={{ fontSize: '14px', color: '#475569', marginBottom: '28px' }}>
-            Profesjonell skipark-administrasjon, Skiselector OCR, Yr-førevelger og Strava-synkronisering.
+          <SkiDisciplinesLine />
+          <p style={{ fontSize: 14, color: '#475569', margin: '10px 0 22px', lineHeight: 1.5 }}>
+            Samle familiens ski, logg vedlikehold og finn riktig par til dagens føre.
           </p>
 
           <button
@@ -3767,6 +3776,7 @@ export default function Home() {
               </button>
             )}
           </div>
+          <SponsorCredit />
         </div>
       </div>
     );
@@ -5922,11 +5932,12 @@ export default function Home() {
                       : `Ingen ski for ${currentMember.name} ennå`)
                     : `Ingen ${recommenderStyle.toLowerCase()}-ski for ${currentMember.name}`}
                 </h3>
+                {memberSkis.length === 0 && <SkiDisciplinesLine />}
                 <p style={{ color: '#64748b', fontSize: '13px', margin: '0 0 14px 0', lineHeight: 1.45 }}>
                   {memberCrossCountrySkis.length === 0
                     ? (memberSkis.length > 0
                       ? 'Skivelgeren og smørerådene gjelder kun langrenn. Alpint og topptur finner du under Mine ski.'
-                      : 'Søk i katalogen, skann etikett, last opp Skiselector-bilde eller legg inn manuelt.')
+                    : 'Velg disiplin når du registrerer ditt første skipar.')
                     : 'Registrer et par i denne stilarten, eller velg «Alle» over.'}
                 </p>
                 <div style={{ display: 'flex', gap: '8px', justifyContent: 'center', flexWrap: 'wrap' }}>
@@ -6141,8 +6152,9 @@ export default function Home() {
                   <SkiIcon size={26} color="#0d9488" />
                 </div>
                 <h2 style={{ margin: 0, fontSize: '18px', fontWeight: '800', color: '#0c2941' }}>Skiparken er tom</h2>
+                <SkiDisciplinesLine />
                 <p style={{ margin: 0, fontSize: '13px', color: '#475569', maxWidth: '340px', lineHeight: 1.5 }}>
-                  Registrer langrennski, alpinski eller toppturski. Skiparken lagres {isCloudMode ? 'i skyen for din konto' : `lokalt i denne nettleseren for aktiv ${user?.id === 'demo-user' ? 'demobruker' : 'konto'}`}.
+                  Skiparken lagres {isCloudMode ? 'i skyen for din konto' : `lokalt i denne nettleseren for aktiv ${user?.id === 'demo-user' ? 'demobruker' : 'konto'}`}.
                 </p>
                 <button
                   type="button"
@@ -6577,6 +6589,7 @@ export default function Home() {
             </section>
 
             <PWAProfileInstallCard pwa={pwa} />
+            <SponsorCredit />
           </div>
         )}
 
