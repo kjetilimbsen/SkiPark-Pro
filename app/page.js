@@ -5,6 +5,7 @@ import { createClient } from '@supabase/supabase-js';
 import PreppBod from '../components/PreppBod';
 import SkiCatalogPicker from '../components/SkiCatalogPicker';
 import AppNav, { resolveActiveTab } from '../components/AppNav';
+import LandingPage from '../components/LandingPage';
 import {
   PurchaseHistoryFields,
   PurchaseHistorySummary,
@@ -3757,99 +3758,27 @@ export default function Home() {
     return <PWASplash />;
   }
 
-  // Innloggingsskjerm
+  // Utlogget landingsside (gjenbruker eksisterende sesjon, OAuth, demo og Supabase-logikk)
   if (!user) {
     return (
-      <div style={{ minHeight: '100dvh', background: 'linear-gradient(180deg, #f0f7ff 0%, #ffffff 100%)', color: '#0f172a', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: 'max(24px, env(safe-area-inset-top)) 20px max(24px, env(safe-area-inset-bottom))', fontFamily: 'system-ui' }}>
-        <div style={{ maxWidth: '440px', width: '100%', marginBottom: '12px' }}>
-          <OfflineStatusBanner isOnline={pwa.isOnline} hasVerifiedLocalBackup={false} />
-          <PWAInstallTip pwa={pwa} />
-        </div>
-        <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', boxSizing: 'border-box', padding: '28px clamp(14px, 5vw, 32px)', borderRadius: '24px', maxWidth: '440px', width: '100%', textAlign: 'center', boxShadow: '0 20px 40px -15px rgba(2, 132, 199, 0.12)' }}>
-          <div style={{ display: 'flex', justifyContent: 'center', marginBottom: '18px' }}>
-            <RacingSkiLogo size={78} />
-          </div>
-          <h1 style={{ fontSize: '28px', fontWeight: '800', margin: '0 0 8px 0', letterSpacing: '-0.02em' }}>
-            SkiPark <span style={{ color: '#0284c7' }}>Pro</span>
-          </h1>
-          <SponsorCredit />
-          <SkiDisciplinesLine />
-          <p style={{ fontSize: 14, color: '#475569', margin: '10px 0 22px', lineHeight: 1.5 }}>
-            Samle familiens ski, logg vedlikehold og finn riktig par til dagens føre.
-          </p>
-
-          <button
-            onClick={handleGoogleLogin}
-            style={{ width: '100%', minHeight: '50px', background: '#0f172a', color: '#ffffff', fontWeight: '700', border: 'none', padding: '12px 20px', borderRadius: '14px', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '12px', fontSize: '15px', marginBottom: '10px' }}
-          >
-            <svg style={{ width: '19px', height: '19px' }} viewBox="0 0 24 24">
-              <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
-              <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
-              <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z" />
-              <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z" />
-            </svg>
-            Fortsett med Google
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setUser({ id: "demo-user", email: "deg@skipark.pro", user_metadata: { full_name: "Skiløper" } })}
-            style={{ width: '100%', minHeight: '44px', background: '#f8fafc', color: '#0c2941', fontWeight: '700', border: '1.5px solid #cbd5e1', padding: '10px 16px', borderRadius: '14px', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', fontSize: '14px', marginBottom: '18px' }}
-          >
-            <SkiIcon size={17} color="#0d9488" />
-            Prøv SkiPark Pro (Demomodus)
-          </button>
-
-          <form onSubmit={handleEmailAuth} style={{ display: 'flex', flexDirection: 'column', gap: '12px', textAlign: 'left' }}>
-            <div>
-              <label style={{ fontSize: '12px', fontWeight: '700', color: '#475569', display: 'block', marginBottom: '4px' }}>E-postadresse</label>
-              <input
-                type="email"
-                required
-                placeholder="deg@eksempel.no"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                style={{ width: '100%', background: '#f8fafc', border: '1px solid #cbd5e1', padding: '12px 14px', borderRadius: '12px', boxSizing: 'border-box' }}
-              />
-            </div>
-            <div>
-              <label style={{ fontSize: '12px', fontWeight: '700', color: '#475569', display: 'block', marginBottom: '4px' }}>Passord</label>
-              <input
-                type="password"
-                required
-                placeholder="Minst 6 tegn"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                style={{ width: '100%', background: '#f8fafc', border: '1px solid #cbd5e1', padding: '12px 14px', borderRadius: '12px', boxSizing: 'border-box' }}
-              />
-            </div>
-            {authMessage.text && (
-              <div style={{ color: authMessage.type === 'error' ? '#dc2626' : '#166534', fontSize: '13px', fontWeight: 'bold' }}>
-                {authMessage.text}
-              </div>
-            )}
-            <button
-              type="submit"
-              disabled={authLoading}
-              style={{ width: '100%', background: '#0284c7', color: '#ffffff', fontWeight: '700', border: 'none', padding: '13px', borderRadius: '12px', cursor: 'pointer', marginTop: '6px' }}
-            >
-              {authLoading ? "Behandler..." : (authMode === "signin" ? "Logg inn med e-post" : "Opprett ny konto")}
-            </button>
-          </form>
-
-          <div style={{ marginTop: '18px', fontSize: '13px', color: '#64748b' }}>
-            {authMode === "signin" ? (
-              <button onClick={() => setAuthMode("signup")} style={{ background: 'none', border: 'none', color: '#0284c7', fontWeight: 'bold', cursor: 'pointer' }}>
-                Registrer ny konto
-              </button>
-            ) : (
-              <button onClick={() => setAuthMode("signin")} style={{ background: 'none', border: 'none', color: '#0284c7', fontWeight: 'bold', cursor: 'pointer' }}>
-                Logg inn her
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
+      <LandingPage
+        Logo={RacingSkiLogo}
+        pwa={pwa}
+        authMode={authMode}
+        setAuthMode={setAuthMode}
+        email={email}
+        setEmail={setEmail}
+        password={password}
+        setPassword={setPassword}
+        authLoading={authLoading}
+        authMessage={authMessage}
+        setAuthMessage={setAuthMessage}
+        handleGoogleLogin={handleGoogleLogin}
+        handleEmailAuth={handleEmailAuth}
+        onTryDemo={() =>
+          setUser({ id: "demo-user", email: "deg@skipark.pro", user_metadata: { full_name: "Skiløper" } })
+        }
+      />
     );
   }
 
