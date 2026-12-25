@@ -5,6 +5,7 @@ import { useParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { sanitizeSkiForShare, mergeTechnicalHistory } from '../../../lib/catalog';
 import { getSkiDiscipline, getDisciplineLabel, getLatestAlpinePrep } from '../../../lib/disciplines';
+import { formatPriorKm } from '../../../lib/purchaseHistory';
 import {
   SkiIcon,
   GrindIcon,
@@ -60,7 +61,7 @@ export default function PublicSkiPage() {
                 const parsed = JSON.parse(localSkis);
                 const found = Array.isArray(parsed) ? parsed.find((s) => s.id === skiId) : null;
                 if (found) {
-                  setSki(found);
+                  setSki(sanitizeSkiForShare(found));
                   setLoading(false);
                   return;
                 }
@@ -70,7 +71,7 @@ export default function PublicSkiPage() {
           throw new Error('Fant ikke dette skiparet. Kontroller lenken.');
         }
         const data = await res.json();
-        setSki(data.ski);
+        setSki(sanitizeSkiForShare(data.ski));
       } catch (err) {
         setError(err.message || 'Kunne ikke laste skikortet');
       } finally {
@@ -438,6 +439,36 @@ export default function PublicSkiPage() {
               </div>
             </>
           )}
+
+          {/* UTSTYRSHISTORIKK (IKKE-PRIVAT) */}
+          {(() => {
+            const hasSeason = Boolean(ski.season && String(ski.season).trim());
+            const hasUsage = Boolean(ski.usageCondition && ski.usageCondition !== 'Ukjent');
+            const hasPriorKm = ski.priorKm !== null && ski.priorKm !== undefined && ski.priorKm !== '';
+            if (!hasSeason && !hasUsage && !hasPriorKm) return null;
+            return (
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '10px', marginBottom: '18px' }}>
+                {hasSeason && (
+                  <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '12px', padding: '12px' }}>
+                    <div style={{ fontSize: '10px', fontWeight: '700', color: '#64748b', textTransform: 'uppercase', marginBottom: '4px' }}>Sesong / årsmodell</div>
+                    <div style={{ fontSize: '15px', fontWeight: '800', color: '#0c2941' }}>{ski.season}</div>
+                  </div>
+                )}
+                {hasUsage && (
+                  <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '12px', padding: '12px' }}>
+                    <div style={{ fontSize: '10px', fontWeight: '700', color: '#64748b', textTransform: 'uppercase', marginBottom: '4px' }}>Brukstilstand</div>
+                    <div style={{ fontSize: '15px', fontWeight: '800', color: '#0c2941' }}>{ski.usageCondition}</div>
+                  </div>
+                )}
+                {hasPriorKm && (
+                  <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '12px', padding: '12px' }}>
+                    <div style={{ fontSize: '10px', fontWeight: '700', color: '#64748b', textTransform: 'uppercase', marginBottom: '4px' }}>Tidligere km</div>
+                    <div style={{ fontSize: '14px', fontWeight: '800', color: '#0c2941' }}>{formatPriorKm(ski.priorKm)}</div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* NOTATER */}
           <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '14px', padding: '16px', marginBottom: '20px' }}>

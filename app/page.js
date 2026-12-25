@@ -6,6 +6,16 @@ import PreppBod from '../components/PreppBod';
 import SkiCatalogPicker from '../components/SkiCatalogPicker';
 import AppNav, { resolveActiveTab } from '../components/AppNav';
 import {
+  PurchaseHistoryFields,
+  PurchaseHistorySummary,
+  ReceiptVaultAndRedaction
+} from '../components/PurchaseReceiptSection';
+import {
+  createEmptyPurchaseFields,
+  normalizePurchaseFields,
+  validatePurchaseFields
+} from '../lib/purchaseHistory';
+import {
   usePWAState,
   PWASplash,
   PWAInstallTip,
@@ -1146,6 +1156,7 @@ function createEmptyNewSkiData(discipline = "langrenn") {
     pocketRearCm: "",
     goodOn: normalizeConditionMap(null),
     badOn: normalizeConditionMap(null),
+    ...createEmptyPurchaseFields(),
     notes: ""
   };
 }
@@ -3241,10 +3252,18 @@ export default function Home() {
       return;
     }
 
+    const purchaseError = validatePurchaseFields(editingSki);
+    if (purchaseError) {
+      setEditError(purchaseError);
+      return;
+    }
+
+    const purchaseNorm = normalizePurchaseFields(editingSki);
     const cleanNumber = normalizeHashToken(editingSki.skiNumber);
     const cleanTag = isXC ? normalizeHashToken(editingSki.tag) : "";
     const cleanSki = isXC ? {
       ...editingSki,
+      ...purchaseNorm,
       discipline: "langrenn",
       skiNumber: cleanNumber || getNextSkiNumber(skis.filter(s => s.id !== editingSki.id && s.memberId === targetMemberId)),
       tag: cleanTag,
@@ -3266,6 +3285,7 @@ export default function Home() {
       updatedAt: new Date().toISOString()
     } : {
       ...editingSki,
+      ...purchaseNorm,
       discipline,
       skiNumber: cleanNumber || getNextSkiNumber(skis.filter(s => s.id !== editingSki.id && s.memberId === targetMemberId)),
       tag: "",
@@ -3415,25 +3435,7 @@ export default function Home() {
     }
   };
 
-  const handleUploadReceipt = async (e) => {
-    const file = e.target.files?.[0];
-    if (!file || !activeSki) return;
-    try {
-      const { previewUrl } = await compressImage(file, 1600, 1600, 0.85);
-      const updated = skis.map(s => s.id === activeSki.id ? {
-        ...s,
-        receiptUrl: previewUrl,
-        maintenanceLog: [
-          { date: new Date().toISOString().split("T")[0], title: "Kvittering / Kjøpsbevis lagret", type: "Dokument" },
-          ...(s.maintenanceLog || [])
-        ]
-      } : s);
-      persistSkis(updated);
-      alert("Kvittering lagret på dette paret.");
-    } catch (err) {
-      alert("Feil ved lagring av kvittering: " + err.message);
-    }
-  };
+  // Privat kvittering håndteres nå i ReceiptVaultAndRedaction (Supabase Storage, aldri base64 i payload)
 
   const handleConnectStrava = async (overrideId, overrideSecret) => {
     try {
@@ -5601,6 +5603,12 @@ export default function Home() {
                   </>
                 )}
 
+                <PurchaseHistoryFields
+                  data={editingSki}
+                  onChange={(next) => { setEditingSki(next); if (editError) setEditError(""); }}
+                  defaultOpen={false}
+                />
+
                 <div>
                   <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', fontWeight: '700', color: '#0c2941', marginBottom: '4px' }}>
                     <FileText size={14} color="#0d9488" />
@@ -6732,6 +6740,12 @@ export default function Home() {
                     setEditingSki({
                       ...activeSki,
                       discipline: activeDisc,
+                      season: activeSki.season || "",
+                      priorKm: activeSki.priorKm === null || activeSki.priorKm === undefined ? "" : String(activeSki.priorKm),
+                      usageCondition: activeSki.usageCondition || "Ukjent",
+                      purchaseDate: activeSki.purchaseDate || "",
+                      purchaseStore: activeSki.purchaseStore || "",
+                      purchasePrice: activeSki.purchasePrice === null || activeSki.purchasePrice === undefined ? "" : String(activeSki.purchasePrice),
                       goodOn: normalizeConditionMap(activeSki.goodOn),
                       badOn: normalizeConditionMap(activeSki.badOn)
                     });
@@ -6860,6 +6874,19 @@ export default function Home() {
                 {activeSki.notes || 'Ingen spesifikke notater registrert for dette paret ennå.'}
               </p>
             </div>
+
+            {/* KJØP OG HISTORIKK + PRIVAT KVITTERING & SLADDET VIDERESALGSKOPI */}
+            <PurchaseHistorySummary ski={activeSki} />
+            <ReceiptVaultAndRedaction
+              ski={activeSki}
+              supabase={supabase}
+              user={user}
+              isCloudMode={isCloudMode}
+              onUpdateSki={(nextSki) => {
+                const updated = skis.map(s => s.id === nextSki.id ? nextSki : s);
+                persistSkis(updated);
+              }}
+            />
 
             {isActiveXC ? (
               <>
@@ -7292,6 +7319,13 @@ export default function Home() {
                 return;
               }
 
+              const purchaseError = validatePurchaseFields(newSkiData);
+              if (purchaseError) {
+                setRegisterError(purchaseError);
+                return;
+              }
+
+              const purchaseNorm = normalizePurchaseFields(newSkiData);
               const rawNum = normalizeHashToken(newSkiData.skiNumber);
               const nextNum = getNextSkiNumber(skis.filter(s => s.memberId === activeMemberId));
 
@@ -7325,6 +7359,7 @@ export default function Home() {
                   pocketRearCm: parseOptionalNumber(newSkiData.pocketRearCm),
                   goodOn: normalizeConditionMap(newSkiData.goodOn),
                   badOn: normalizeConditionMap(newSkiData.badOn),
+                  ...purchaseNorm,
                   stravaKm: 0,
                   notes: String(newSkiData.notes || "").trim(),
                   maintenanceLog: []
@@ -7350,6 +7385,7 @@ export default function Home() {
                   baseAngleDeg: parseNumOrNull(newSkiData.baseAngleDeg),
                   skiDays: parseNumOrNull(newSkiData.skiDays) ?? 0,
                   preferredSurface: String(newSkiData.preferredSurface || "").trim(),
+                  ...purchaseNorm,
                   grindHistory: [],
                   stravaKm: 0,
                   notes: String(newSkiData.notes || "").trim(),
@@ -7497,6 +7533,12 @@ export default function Home() {
                   </div>
                 </>
               )}
+
+              <PurchaseHistoryFields
+                data={newSkiData}
+                onChange={(next) => { setNewSkiData(next); if (registerError) setRegisterError(""); }}
+                defaultOpen={false}
+              />
 
               <div>
                 <label style={{ fontSize: '12px', fontWeight: '700', color: '#0c2941', display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '4px' }}>
