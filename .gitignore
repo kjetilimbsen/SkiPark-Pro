@@ -1,0 +1,17 @@
+# Dependencies
+/node_modules
+
+# Next.js build output
+/.next/
+/out/
+
+# Generated local OCR runtime assets (copied automatically via predev/prebuild from npm)
+/public/tesseract/
+
+# Local environment files
+.env*.local
+.env
+
+# Logs and OS files
+*.log
+.DS_Store

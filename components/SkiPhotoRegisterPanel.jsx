@@ -17,6 +17,7 @@ import {
   matchSkiPhotoToCatalog,
   buildConfirmedSkiPhotoPatch
 } from '../lib/skiPhotoAnalyze';
+import { runLocalSkiLabelOcr } from '../lib/localSkiOcr';
 import { BetaBadge } from './BetaWidgets';
 import {
   Camera,
@@ -29,7 +30,8 @@ import {
   Info,
   Search,
   Trash2,
-  SkiIcon
+  SkiIcon,
+  ShieldCheck
 } from './Icons';
 
 const DISCIPLINE_LABELS = {
@@ -58,10 +60,10 @@ const labelStyle = {
 
 const CLIENT_ANALYZE_TIMEOUT_MS = 55000;
 
-// Gjenbrukbart kall mot separat API-rute /api/ski-photo/analyze (kun etter aktivt brukervalg)
+// Valgfritt kall mot separat API-rute /api/ski-photo/analyze (kun etter eksplisitt Gemini-valg)
 export async function analyzeSkiPhotoWithGemini({ supabase, file, signal: externalSignal }) {
   if (!supabase) {
-    throw new Error('Logg inn med en konto for å bruke bildeanalyse.');
+    throw new Error('Logg inn med en konto for å bruke Google Gemini-utfylling.');
   }
   if (!file) {
     throw new Error('Velg eller ta et bilde først.');
@@ -93,7 +95,7 @@ export async function analyzeSkiPhotoWithGemini({ supabase, file, signal: extern
   if (externalSignal) {
     if (externalSignal.aborted) {
       clearTimeout(timeoutTimer);
-      throw new Error('Bildeanalysen ble avbrutt. Bildet ligger fortsatt klart.');
+      throw new Error('Gemini-analysen ble avbrutt. Bildet ligger fortsatt klart.');
     }
     externalSignal.addEventListener('abort', onExternalAbort, { once: true });
   }
@@ -108,9 +110,9 @@ export async function analyzeSkiPhotoWithGemini({ supabase, file, signal: extern
     });
   } catch (err) {
     if (timedOut || err?.name === 'AbortError') {
-      throw new Error('Bildeanalysen tok for lang tid (tidsavbrudd). Bildet ligger fortsatt klart – prøv på nytt, eller fyll inn manuelt.');
+      throw new Error('Gemini-analysen tok for lang tid (tidsavbrudd). Lokale treff og bildet er beholdt.');
     }
-    throw new Error('Nettverksfeil: klarte ikke å kontakte serveren. Sjekk tilkoblingen og prøv på nytt.');
+    throw new Error('Nettverksfeil: klarte ikke å kontakte serveren. Sjekk tilkoblingen og prøv igjen.');
   } finally {
     clearTimeout(timeoutTimer);
     if (externalSignal) {
@@ -131,28 +133,28 @@ export async function analyzeSkiPhotoWithGemini({ supabase, file, signal: extern
 
   if (!payload || typeof payload !== 'object') {
     if (res.status === 504 || res.status === 408) {
-      throw new Error('Bildeanalysen tok for lang tid (timeout). Bildet ligger fortsatt klart – prøv på nytt, eller fyll inn manuelt.');
+      throw new Error('Gemini-analysen tok for lang tid (timeout). Lokale treff og bildet er beholdt.');
     }
     if (res.status === 429) {
       throw new Error('For mange forespørsler eller kvote nådd. Vent litt og prøv på nytt.');
     }
-    throw new Error('Serveren returnerte et uleselig svar (ikke gyldig JSON). Bildet ligger fortsatt klart – prøv på nytt, eller fyll inn manuelt.');
+    throw new Error('Serveren returnerte et uleselig svar (ikke gyldig JSON). Bildet er beholdt.');
   }
 
   if (!res.ok || !payload?.ok) {
     if (res.status === 504 || res.status === 408 || payload?.code === 'timeout') {
-      throw new Error(payload?.error || 'Bildeanalysen tok for lang tid (timeout). Bildet ligger fortsatt klart – prøv på nytt.');
+      throw new Error(payload?.error || 'Gemini-analysen tok for lang tid (timeout).');
     }
     if (res.status === 429 || payload?.code === 'quota') {
-      throw new Error(payload?.error || 'Kvote- eller hastighetsgrense nådd. Vent litt og prøv på nytt.');
+      throw new Error(payload?.error || 'Kvote- eller hastighetsgrense nådd. Vent litt og prøv igjen.');
     }
     if (payload?.code === 'invalid_json') {
-      throw new Error(payload?.error || 'Uleselig svar fra bildeanalysen (ikke gyldig JSON). Prøv på nytt.');
+      throw new Error(payload?.error || 'Uleselig svar fra Gemini (ikke gyldig JSON).');
     }
     if (payload?.code === 'network') {
-      throw new Error(payload?.error || 'Nettverksfeil mot bildeanalysen. Prøv på nytt.');
+      throw new Error(payload?.error || 'Nettverksfeil mot Gemini.');
     }
-    throw new Error(payload?.error || 'Bildeanalyse feilet. Bildet ligger fortsatt klart – prøv på nytt, eller fyll inn manuelt.');
+    throw new Error(payload?.error || 'Gemini-analyse feilet. Lokale treff og bildet er beholdt.');
   }
 
   return sanitizeSkiPhotoAnalysis(payload.fields);
@@ -209,6 +211,7 @@ function emptyDraft(currentDiscipline) {
     brand: '',
     model: '',
     variant: '',
+    grind: '',
     discipline: ALLOWED_SKI_PHOTO_DISCIPLINES.includes(currentDiscipline) ? currentDiscipline : '',
     skiType: '',
     lengthCm: '',
@@ -221,6 +224,7 @@ function initialFlagsFromDraft(draft) {
     brand: Boolean(draft.brand),
     model: Boolean(draft.model),
     variant: Boolean(draft.variant),
+    grind: Boolean(draft.grind),
     discipline: Boolean(draft.discipline),
     skiType: Boolean(draft.skiType),
     lengthCm: draft.lengthCm !== '' && draft.lengthCm !== null && draft.lengthCm !== undefined,
@@ -242,27 +246,38 @@ export default function SkiPhotoRegisterPanel({
 }) {
   const cameraInputRef = useRef(null);
   const galleryInputRef = useRef(null);
+  const activeAbortRef = useRef(null);
 
   const [preparing, setPreparing] = useState(false);
-  const [analyzing, setAnalyzing] = useState(false);
+  const [ocrBusy, setOcrBusy] = useState(false);
+  const [ocrStage, setOcrStage] = useState('');
+  const [geminiBusy, setGeminiBusy] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [errorMsg, setErrorMsg] = useState('');
+  const [geminiErrorMsg, setGeminiErrorMsg] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
   const [analysisDone, setAnalysisDone] = useState(false);
-  const [analysisMeta, setAnalysisMeta] = useState({ confidence: 0, uncertain: false, foundAny: false });
+  const [analysisSource, setAnalysisSource] = useState(''); // 'local' | 'local+gemini' | 'gemini'
+  const [analysisMeta, setAnalysisMeta] = useState({
+    confidence: 0,
+    uncertain: false,
+    foundAny: false,
+    rotationsTried: 0,
+    timedOut: false
+  });
+  const [rawOcrText, setRawOcrText] = useState('');
   const [draft, setDraft] = useState(() => emptyDraft(currentDiscipline));
   const [selectedFlags, setSelectedFlags] = useState(() => initialFlagsFromDraft(emptyDraft(currentDiscipline)));
   const [useAsPrimary, setUseAsPrimary] = useState(Boolean(pendingSkiPhoto?.useAsPrimary ?? isCloudMode));
   const [catalogList, setCatalogList] = useState([]);
   const [catalogLoading, setCatalogLoading] = useState(false);
-  const [selectedCatalogId, setSelectedCatalogId] = useState(null); // null = ingen match valgt
-  const analyzeAbortRef = useRef(null);
+  const [selectedCatalogId, setSelectedCatalogId] = useState(null);
 
   const canUseCloud = Boolean(isCloudMode && supabase && user?.id);
+  const isBusy = ocrBusy || geminiBusy;
 
-  // Tell sekunder under pågående bildeanalyse for tydelig framdrift
   useEffect(() => {
-    if (!analyzing) {
+    if (!isBusy) {
       setElapsedSec(0);
       return;
     }
@@ -271,19 +286,17 @@ export default function SkiPhotoRegisterPanel({
       setElapsedSec(Math.floor((Date.now() - start) / 1000));
     }, 1000);
     return () => clearInterval(timer);
-  }, [analyzing]);
+  }, [isBusy]);
 
-  // Avbryt eventuell aktiv forespørsel ved avmontering
   useEffect(() => {
     return () => {
-      if (analyzeAbortRef.current) {
-        analyzeAbortRef.current.abort();
-        analyzeAbortRef.current = null;
+      if (activeAbortRef.current) {
+        activeAbortRef.current.abort();
+        activeAbortRef.current = null;
       }
     };
   }, []);
 
-  // Sync lokal checkbox med foreldretilstand når bruker åpner/lukker
   useEffect(() => {
     if (!pendingSkiPhoto) {
       setUseAsPrimary(canUseCloud);
@@ -292,7 +305,6 @@ export default function SkiPhotoRegisterPanel({
     }
   }, [pendingSkiPhoto?.fileName, pendingSkiPhoto?.sizeBytes, canUseCloud]);
 
-  // Last lokal produktkatalog kun når vi har analyserte felter (langrenn / ukjent disiplin)
   useEffect(() => {
     if (!analysisDone || !ensureSkisCatalogLoaded) return;
     if (draft.discipline === 'alpint' || draft.discipline === 'topptur') {
@@ -330,7 +342,6 @@ export default function SkiPhotoRegisterPanel({
     );
   }, [analysisDone, catalogList, draft.brand, draft.model, draft.variant, draft.discipline, draft.skiType, draft.lengthCm]);
 
-  // Nullstill valgt katalogtreff hvis det ikke lenger finnes blant maks 3 forslag
   useEffect(() => {
     if (selectedCatalogId && !catalogMatches.some((m) => m.ski.id === selectedCatalogId)) {
       setSelectedCatalogId(null);
@@ -343,14 +354,29 @@ export default function SkiPhotoRegisterPanel({
   );
 
   const resetAnalysisState = () => {
+    if (activeAbortRef.current) {
+      activeAbortRef.current.abort();
+      activeAbortRef.current = null;
+    }
     setErrorMsg('');
+    setGeminiErrorMsg('');
     setStatusMsg('');
+    setOcrStage('');
     setAnalysisDone(false);
-    setAnalysisMeta({ confidence: 0, uncertain: false, foundAny: false });
+    setAnalysisSource('');
+    setRawOcrText('');
+    setAnalysisMeta({ confidence: 0, uncertain: false, foundAny: false, rotationsTried: 0, timedOut: false });
     const nextDraft = emptyDraft('');
     setDraft(nextDraft);
     setSelectedFlags(initialFlagsFromDraft(nextDraft));
     setSelectedCatalogId(null);
+  };
+
+  const handleAbortActive = () => {
+    if (activeAbortRef.current) {
+      activeAbortRef.current.abort();
+      activeAbortRef.current = null;
+    }
   };
 
   const handlePickFile = async (e) => {
@@ -363,16 +389,15 @@ export default function SkiPhotoRegisterPanel({
     try {
       const compressed = await compressImageWithoutExif(file, { maxDimension: 1600, quality: 0.82 });
       const objectUrl = URL.createObjectURL(compressed.file);
-      const nextPending = {
+      onPendingSkiPhotoChange({
         file: compressed.file,
         mimeType: compressed.mimeType,
         fileName: compressed.fileName,
         sizeBytes: compressed.sizeBytes,
         objectUrl,
         useAsPrimary: canUseCloud ? useAsPrimary : false
-      };
-      onPendingSkiPhotoChange(nextPending);
-      setStatusMsg('Bildet er komprimert uten EXIF/posisjonsdata. Ingen ting er sendt eller lagret ennå.');
+      });
+      setStatusMsg('Bildet er komprimert lokalt uten EXIF/posisjonsdata. Ingen ting er sendt eller lagret.');
     } catch (err) {
       setErrorMsg(err?.message || 'Kunne ikke bruke bildet.');
     } finally {
@@ -393,34 +418,32 @@ export default function SkiPhotoRegisterPanel({
     }
   };
 
-  const handleAnalyze = async () => {
-    if (!pendingSkiPhoto?.file || analyzing) return;
-    if (!canUseCloud) {
-      setErrorMsg('Logg inn med en konto for å bruke Google Gemini-analyse. Du kan fortsatt fylle inn manuelt.');
-      return;
-    }
-
-    if (analyzeAbortRef.current) {
-      analyzeAbortRef.current.abort();
-    }
-    const abortCtrl = new AbortController();
-    analyzeAbortRef.current = abortCtrl;
+  // Førstevalg: lokal tekstlesing i nettleseren (ingen opplasting, fungerer også i demo/offline)
+  const handleRunLocalOcr = async () => {
+    if (!pendingSkiPhoto?.file || isBusy) return;
+    handleAbortActive();
+    const ctrl = new AbortController();
+    activeAbortRef.current = ctrl;
 
     setErrorMsg('');
+    setGeminiErrorMsg('');
     setStatusMsg('');
-    setElapsedSec(0);
-    setAnalyzing(true);
+    setOcrStage('Laster lokal tekstleser...');
+    setOcrBusy(true);
     try {
-      const result = await analyzeSkiPhotoWithGemini({
-        supabase,
-        file: pendingSkiPhoto.file,
-        signal: abortCtrl.signal
+      const result = await runLocalSkiLabelOcr(pendingSkiPhoto.file, {
+        signal: ctrl.signal,
+        timeoutMs: 28000,
+        onProgress: (p) => {
+          if (p?.stage) setOcrStage(p.stage);
+        }
       });
-      const foundAny = hasAnySkiPhotoField(result);
+
       const nextDraft = {
         brand: result.brand || '',
         model: result.model || '',
         variant: result.variant || '',
+        grind: result.grind || '',
         discipline: result.discipline || '',
         skiType: result.skiType || '',
         lengthCm: result.lengthCm !== null && result.lengthCm !== undefined ? String(result.lengthCm) : '',
@@ -429,27 +452,93 @@ export default function SkiPhotoRegisterPanel({
       setDraft(nextDraft);
       setSelectedFlags(initialFlagsFromDraft(nextDraft));
       setSelectedCatalogId(null);
+      setRawOcrText(result.rawText || '');
+      setAnalysisSource('local');
       setAnalysisMeta({
         confidence: result.confidence,
         uncertain: result.uncertain,
-        foundAny
+        foundAny: result.foundAny,
+        rotationsTried: result.rotationsTried || 1,
+        timedOut: Boolean(result.timedOut)
       });
       setAnalysisDone(true);
     } catch (err) {
-      setErrorMsg(err?.message || 'Kunne ikke analysere bildet. Bildet ligger fortsatt klart – prøv på nytt, eller fyll inn manuelt.');
+      setErrorMsg(err?.message || 'Lokal tekstlesing feilet. Du kan prøve på nytt, bruke Gemini valgfritt eller fylle inn manuelt.');
     } finally {
-      if (analyzeAbortRef.current === abortCtrl) {
-        analyzeAbortRef.current = null;
-      }
-      setAnalyzing(false);
+      if (activeAbortRef.current === ctrl) activeAbortRef.current = null;
+      setOcrBusy(false);
+      setOcrStage('');
+    }
+  };
+
+  // Valgfri Gemini-utfylling (kun etter eget aktivt valg, bevarer lokale treff)
+  const handleRunOptionalGemini = async () => {
+    if (!pendingSkiPhoto?.file || isBusy) return;
+    if (!canUseCloud) {
+      setGeminiErrorMsg('Logg inn med en konto for å bruke valgfri Gemini-utfylling. Lokal lesing virker uten innlogging.');
+      return;
+    }
+
+    handleAbortActive();
+    const ctrl = new AbortController();
+    activeAbortRef.current = ctrl;
+
+    setGeminiErrorMsg('');
+    setErrorMsg('');
+    setGeminiBusy(true);
+    try {
+      const result = await analyzeSkiPhotoWithGemini({
+        supabase,
+        file: pendingSkiPhoto.file,
+        signal: ctrl.signal
+      });
+
+      const hadLocal = analysisDone && (analysisSource === 'local' || analysisSource === 'local+gemini');
+      const nextDraft = hadLocal
+        ? {
+            brand: draft.brand || result.brand || '',
+            model: draft.model || result.model || '',
+            variant: draft.variant || result.variant || '',
+            grind: draft.grind || result.grind || '',
+            discipline: draft.discipline || result.discipline || '',
+            skiType: draft.skiType || result.skiType || '',
+            lengthCm: draft.lengthCm !== '' ? draft.lengthCm : (result.lengthCm !== null && result.lengthCm !== undefined ? String(result.lengthCm) : ''),
+            season: draft.season || result.season || ''
+          }
+        : {
+            brand: result.brand || '',
+            model: result.model || '',
+            variant: result.variant || '',
+            grind: result.grind || '',
+            discipline: result.discipline || '',
+            skiType: result.skiType || '',
+            lengthCm: result.lengthCm !== null && result.lengthCm !== undefined ? String(result.lengthCm) : '',
+            season: result.season || ''
+          };
+
+      const foundAny = hasAnySkiPhotoField(nextDraft);
+      setDraft(nextDraft);
+      setSelectedFlags(initialFlagsFromDraft(nextDraft));
+      setSelectedCatalogId(null);
+      setAnalysisSource(hadLocal ? 'local+gemini' : 'gemini');
+      setAnalysisMeta({
+        confidence: Math.max(analysisMeta.confidence || 0, result.confidence || 0),
+        uncertain: Boolean(result.uncertain) || !nextDraft.model,
+        foundAny,
+        rotationsTried: analysisMeta.rotationsTried || 0,
+        timedOut: false
+      });
+      setAnalysisDone(true);
+    } catch (err) {
+      setGeminiErrorMsg(err?.message || 'Valgfri Gemini-utfylling feilet. Lokale treff og bildet er beholdt.');
+    } finally {
+      if (activeAbortRef.current === ctrl) activeAbortRef.current = null;
+      setGeminiBusy(false);
     }
   };
 
   const updateDraftField = (key, value) => {
-    setDraft((prev) => {
-      const next = { ...prev, [key]: value };
-      return next;
-    });
+    setDraft((prev) => ({ ...prev, [key]: value }));
     const hasVal = value !== '' && value !== null && value !== undefined;
     setSelectedFlags((prev) => ({ ...prev, [key]: hasVal }));
   };
@@ -467,6 +556,7 @@ export default function SkiPhotoRegisterPanel({
   };
 
   const handleManualWithOptionalPhoto = () => {
+    handleAbortActive();
     if (pendingSkiPhoto && canUseCloud && useAsPrimary) {
       onPendingSkiPhotoChange({ ...pendingSkiPhoto, useAsPrimary: true });
       onUsePhotoOnly(true);
@@ -507,7 +597,7 @@ export default function SkiPhotoRegisterPanel({
         </div>
         <button
           type="button"
-          onClick={onCancel}
+          onClick={() => { handleAbortActive(); onCancel(); }}
           aria-label="Lukk bildeanalyse"
           style={{
             minWidth: '44px',
@@ -530,21 +620,11 @@ export default function SkiPhotoRegisterPanel({
       <div style={{ background: '#f0f9ff', border: '1px solid #bae6fd', borderRadius: '10px', padding: '9px 11px', fontSize: '12px', color: '#0c2941', lineHeight: 1.45, display: 'flex', alignItems: 'flex-start', gap: '7px' }}>
         <Info size={15} color="#0284c7" style={{ flexShrink: 0, marginTop: '1px' }} />
         <span>
-          <strong>Fototips:</strong> Ta bilde nært i godt lys slik at modelltekst og lengde (cm) er tydelig lesbare på skien eller etiketten.
+          <strong>Fototips:</strong> Ta bilde nært etiketten eller skiteksten i godt lys slik at merke, føre, slipkode og lengde (cm) er tydelig lesbare.
         </span>
       </div>
 
-      {/* Innloggingskrav i demo/lokal modus */}
-      {!canUseCloud && (
-        <div style={{ background: '#fffbeb', border: '1px solid #fcd34d', borderRadius: '10px', padding: '10px 12px', fontSize: '12px', color: '#78350f', lineHeight: 1.45, display: 'flex', alignItems: 'flex-start', gap: '7px' }}>
-          <Lock size={15} color="#b45309" style={{ flexShrink: 0, marginTop: '1px' }} />
-          <span>
-            <strong>Krever innlogging:</strong> Automatisk lesing med Google Gemini og privat bildelagring krever innlogget konto. Ingen filer sendes i demo- eller lokal modus. Du kan fortsatt fylle inn skiene manuelt.
-          </span>
-        </div>
-      )}
-
-      {/* Skjulte filvelgere: kamera og galleri (ett bilde) */}
+      {/* Skjulte filvelgere */}
       <input
         ref={cameraInputRef}
         type="file"
@@ -614,12 +694,15 @@ export default function SkiPhotoRegisterPanel({
               <span>Velg fra galleri</span>
             </button>
           </div>
-          <div style={{ fontSize: '11px', color: '#64748b' }}>
-            Ett bilde (JPEG, PNG eller WebP). Bildet komprimeres og renses for EXIF/GPS-data lokalt før bruk.
+          <div style={{ fontSize: '11px', color: '#475569', display: 'flex', alignItems: 'center', gap: '5px', lineHeight: 1.4 }}>
+            <ShieldCheck size={14} color="#0d9488" style={{ flexShrink: 0 }} />
+            <span>
+              Tekstlesing skjer lokalt i nettleseren din uten opplasting til sky eller CDN.
+            </span>
           </div>
         </div>
       ) : (
-        /* Steg 2: Forhåndsvisning + bytt bilde + aktivt valg for Gemini-analyse */
+        /* Steg 2: Forhåndsvisning + lokal OCR først */
         <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
           <div style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '12px', padding: '10px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
             <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
@@ -639,7 +722,7 @@ export default function SkiPhotoRegisterPanel({
                 <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
                   <button
                     type="button"
-                    disabled={analyzing || preparing}
+                    disabled={isBusy || preparing}
                     onClick={() => galleryInputRef.current?.click()}
                     style={{ minHeight: '44px', background: '#f1f5f9', color: '#0c2941', border: '1px solid #cbd5e1', borderRadius: '9px', padding: '6px 10px', fontSize: '12px', fontWeight: '700', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
                   >
@@ -648,7 +731,7 @@ export default function SkiPhotoRegisterPanel({
                   </button>
                   <button
                     type="button"
-                    disabled={analyzing || preparing}
+                    disabled={isBusy || preparing}
                     onClick={() => cameraInputRef.current?.click()}
                     style={{ minHeight: '44px', background: '#f1f5f9', color: '#0c2941', border: '1px solid #cbd5e1', borderRadius: '9px', padding: '6px 10px', fontSize: '12px', fontWeight: '700', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
                   >
@@ -657,7 +740,7 @@ export default function SkiPhotoRegisterPanel({
                   </button>
                   <button
                     type="button"
-                    disabled={analyzing || preparing}
+                    disabled={isBusy || preparing}
                     onClick={handleRemovePhoto}
                     aria-label="Fjern bilde"
                     style={{ minWidth: '44px', minHeight: '44px', background: '#ffffff', color: '#b91c1c', border: '1px solid #fecaca', borderRadius: '9px', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
@@ -668,7 +751,7 @@ export default function SkiPhotoRegisterPanel({
               </div>
             </div>
 
-            {canUseCloud && (
+            {canUseCloud ? (
               <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', fontWeight: '700', color: '#0c2941', cursor: 'pointer', padding: '6px 8px', background: '#f0fdfa', borderRadius: '8px', border: '1px solid #ccfbf1' }}>
                 <input
                   type="checkbox"
@@ -678,65 +761,92 @@ export default function SkiPhotoRegisterPanel({
                 />
                 <span>Bruk bildet som privat hovedbilde etter at skiparet lagres</span>
               </label>
+            ) : (
+              <div style={{ fontSize: '11px', color: '#64748b', display: 'flex', alignItems: 'center', gap: '5px' }}>
+                <Lock size={13} />
+                <span>Lokal lesing virker uten innlogging. Privat lagring av bildet krever konto.</span>
+              </div>
             )}
           </div>
 
-          {/* Opplysning om Google Gemini før aktivt valg */}
           {!analysisDone && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              <div style={{ fontSize: '12px', color: '#334155', lineHeight: 1.45, background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '10px', padding: '9px 11px' }}>
-                <strong>Før analyse:</strong> Når du velger <strong>«Analyser bilde»</strong>, sendes dette komprimerte bildet (uten EXIF) til <strong>Google Gemini</strong> via serveren for å lese synlig tekst. Ingen data lagres før du selv lagrer skiparet.
+              <div style={{ fontSize: '12px', color: '#0f172a', lineHeight: 1.45, background: '#f0fdfa', border: '1px solid #99f6e4', borderRadius: '10px', padding: '9px 11px', display: 'flex', alignItems: 'flex-start', gap: '7px' }}>
+                <ShieldCheck size={15} color="#0d9488" style={{ flexShrink: 0, marginTop: '1px' }} />
+                <span>
+                  <strong>Privat lokal lesing:</strong> «Les tekst lokalt» analyserer bildet direkte i nettleseren din med automatisk rotasjon. Bildet sendes ikke til Google Gemini med mindre du selv velger det etterpå.
+                </span>
               </div>
+
               <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                 <button
                   type="button"
-                  disabled={!canUseCloud || analyzing || preparing}
-                  onClick={handleAnalyze}
+                  disabled={isBusy || preparing}
+                  onClick={handleRunLocalOcr}
                   style={{
-                    flex: '1 1 180px',
+                    flex: '1 1 190px',
                     minHeight: '46px',
-                    background: canUseCloud ? '#0c2941' : '#94a3b8',
+                    background: '#0c2941',
                     color: '#ffffff',
                     border: 'none',
                     borderRadius: '11px',
                     padding: '10px 14px',
                     fontSize: '14px',
                     fontWeight: '700',
-                    cursor: (!canUseCloud || analyzing) ? 'not-allowed' : 'pointer',
+                    cursor: isBusy ? 'wait' : 'pointer',
                     display: 'inline-flex',
                     alignItems: 'center',
                     justifyContent: 'center',
                     gap: '7px'
                   }}
                 >
-                  {analyzing ? <RefreshCw size={15} color="#5eead4" /> : <Search size={15} color="#5eead4" />}
-                  <span>{analyzing ? `Analyserer bilde... (${elapsedSec} s)` : 'Analyser bilde'}</span>
+                  {ocrBusy ? <RefreshCw size={15} color="#5eead4" /> : <Search size={15} color="#5eead4" />}
+                  <span>{ocrBusy ? `Leser lokalt... (${elapsedSec} s)` : 'Les tekst lokalt'}</span>
                 </button>
-                <button
-                  type="button"
-                  disabled={analyzing}
-                  onClick={handleManualWithOptionalPhoto}
-                  style={{
-                    flex: '1 1 160px',
-                    minHeight: '46px',
-                    background: '#ffffff',
-                    color: '#0c2941',
-                    border: '1px solid #cbd5e1',
-                    borderRadius: '11px',
-                    padding: '10px 12px',
-                    fontSize: '13px',
-                    fontWeight: '700',
-                    cursor: 'pointer'
-                  }}
-                >
-                  {canUseCloud && useAsPrimary ? 'Fyll manuelt med bildet' : 'Fyll manuelt uten AI'}
-                </button>
+                {ocrBusy ? (
+                  <button
+                    type="button"
+                    onClick={handleAbortActive}
+                    style={{
+                      minHeight: '46px',
+                      background: '#ffffff',
+                      color: '#b91c1c',
+                      border: '1px solid #fecaca',
+                      borderRadius: '11px',
+                      padding: '10px 14px',
+                      fontSize: '13px',
+                      fontWeight: '700',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    Avbryt lesing
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={handleManualWithOptionalPhoto}
+                    style={{
+                      flex: '1 1 150px',
+                      minHeight: '46px',
+                      background: '#ffffff',
+                      color: '#0c2941',
+                      border: '1px solid #cbd5e1',
+                      borderRadius: '11px',
+                      padding: '10px 12px',
+                      fontSize: '13px',
+                      fontWeight: '700',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    {canUseCloud && useAsPrimary ? 'Fyll manuelt med bildet' : 'Fyll manuelt'}
+                  </button>
+                )}
               </div>
-              {analyzing && (
-                <div style={{ fontSize: '12px', color: '#0369a1', background: '#f0f9ff', border: '1px solid #bae6fd', borderRadius: '9px', padding: '8px 10px', lineHeight: 1.4 }}>
-                  {elapsedSec < 12
-                    ? 'Leser synlig tekst på skien/etiketten med Google Gemini Flash...'
-                    : 'Tar litt lengre tid enn vanlig – venter fortsatt på svar (maks ca. 45–55 s)...'}
+
+              {ocrBusy && (
+                <div style={{ fontSize: '12px', color: '#0f766e', background: '#f0fdfa', border: '1px solid #99f6e4', borderRadius: '9px', padding: '8px 10px', lineHeight: 1.4 }}>
+                  {ocrStage || 'Leser tekst lokalt i nettleseren...'}
                 </div>
               )}
             </div>
@@ -744,7 +854,7 @@ export default function SkiPhotoRegisterPanel({
         </div>
       )}
 
-      {statusMsg && !errorMsg && !analysisDone && !analyzing && (
+      {statusMsg && !errorMsg && !analysisDone && !isBusy && (
         <div style={{ fontSize: '12px', color: '#0f766e', fontWeight: '600' }}>
           {statusMsg}
         </div>
@@ -757,15 +867,25 @@ export default function SkiPhotoRegisterPanel({
             <span>{errorMsg}</span>
           </div>
           <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-            {canUseCloud && pendingSkiPhoto && (
+            {pendingSkiPhoto && (
               <button
                 type="button"
-                disabled={analyzing}
-                onClick={handleAnalyze}
-                style={{ minHeight: '44px', background: '#0c2941', color: '#ffffff', border: 'none', borderRadius: '9px', padding: '6px 12px', fontSize: '12px', fontWeight: '700', cursor: analyzing ? 'wait' : 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                disabled={isBusy}
+                onClick={handleRunLocalOcr}
+                style={{ minHeight: '44px', background: '#0c2941', color: '#ffffff', border: 'none', borderRadius: '9px', padding: '6px 12px', fontSize: '12px', fontWeight: '700', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
               >
                 <RefreshCw size={14} color="#5eead4" />
-                <span>Prøv på nytt</span>
+                <span>Prøv lokal lesing igjen</span>
+              </button>
+            )}
+            {pendingSkiPhoto && canUseCloud && (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={handleRunOptionalGemini}
+                style={{ minHeight: '44px', background: '#f0f9ff', color: '#0c2941', border: '1px solid #0284c7', borderRadius: '9px', padding: '6px 12px', fontSize: '12px', fontWeight: '700', cursor: 'pointer' }}
+              >
+                {geminiBusy ? `Prøver Gemini... (${elapsedSec} s)` : 'Prøv Gemini (valgfritt)'}
               </button>
             )}
             <button
@@ -773,25 +893,54 @@ export default function SkiPhotoRegisterPanel({
               onClick={handleManualWithOptionalPhoto}
               style={{ minHeight: '44px', background: '#ffffff', color: '#0c2941', border: '1px solid #cbd5e1', borderRadius: '9px', padding: '6px 12px', fontSize: '12px', fontWeight: '700', cursor: 'pointer' }}
             >
-              {canUseCloud && pendingSkiPhoto && useAsPrimary ? 'Bruk bildet uten AI og fyll manuelt' : 'Fortsett manuelt'}
+              Fyll manuelt
             </button>
           </div>
         </div>
       )}
 
-      {/* Steg 3: Gjennomgang, redigering og valgfri katalogmatch */}
+      {/* Steg 3: Gjennomgang av lokale deltreff + redigerbar hjelpetekst + valgfri Gemini-utfylling */}
       {analysisDone && (
         <div style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '12px', padding: '12px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
-          {(!analysisMeta.foundAny || analysisMeta.uncertain) && (
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <span style={{ fontSize: '11px', fontWeight: '800', color: analysisSource === 'local' ? '#0f766e' : '#0369a1', background: analysisSource === 'local' ? '#f0fdfa' : '#f0f9ff', border: `1px solid ${analysisSource === 'local' ? '#99f6e4' : '#bae6fd'}`, borderRadius: '6px', padding: '3px 7px' }}>
+              {analysisSource === 'local'
+                ? 'Lest lokalt i nettleseren (ikke lastet opp)'
+                : analysisSource === 'local+gemini'
+                  ? 'Lokal lesing + Gemini-utfylling'
+                  : 'Lest med Google Gemini'}
+            </span>
+          </div>
+
+          {(!analysisMeta.foundAny || analysisMeta.uncertain || analysisMeta.timedOut) && (
             <div style={{ background: '#fffbeb', border: '1px solid #fcd34d', borderRadius: '9px', padding: '9px 11px', fontSize: '12px', color: '#78350f', lineHeight: 1.4, display: 'flex', alignItems: 'flex-start', gap: '6px' }}>
               <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: '1px' }} />
               <span>
-                {!analysisMeta.foundAny
-                  ? 'Fant ingen tydelig lesbar tekst på bildet. Fyll inn feltene manuelt, eller ta et nærmere bilde.'
-                  : !draft.model
-                    ? 'Fant delvis treff fra etiketten/skien uten tydelig modellnavn. Kontroller feltene og fyll inn resten manuelt.'
-                    : 'Noen detaljer var usikre på bildet. Kontroller og rett feltene før du bruker dem i skjemaet.'}
+                {analysisMeta.timedOut
+                  ? 'Lokal lesing nådde tidsgrensen uten sikre treff. Prøv et nærmere bilde, fyll inn manuelt, eller velg valgfri Gemini nedenfor.'
+                  : !analysisMeta.foundAny
+                    ? 'Fant ingen sikre felt lokalt. Kontroller teksten under, fyll inn manuelt, eller prøv Gemini valgfritt.'
+                    : !draft.model
+                      ? 'Fant lokale deltreff uten modellnavn. Slipkode holdes adskilt fra modell – kontroller feltene før du bruker dem.'
+                      : 'Noen detaljer var usikre. Kontroller og rett feltene før du bruker dem i skjemaet.'}
               </span>
+            </div>
+          )}
+
+          {/* Redigerbar hjelpetekst for synlig OCR-tekst ved usikkerhet/deltreff */}
+          {(rawOcrText || analysisMeta.uncertain || !analysisMeta.foundAny) && (
+            <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '10px', padding: '9px 10px' }}>
+              <label htmlFor="ski-ocr-raw-text" style={{ display: 'block', fontSize: '11px', fontWeight: '700', color: '#334155', marginBottom: '4px' }}>
+                Synlig tekst lest lokalt (redigerbar hjelp)
+              </label>
+              <textarea
+                id="ski-ocr-raw-text"
+                rows={3}
+                value={rawOcrText}
+                onChange={(e) => setRawOcrText(e.target.value)}
+                placeholder="Ingen synlig tekst fanget opp – du kan skrive stikkord eller fylle feltene direkte nedenfor."
+                style={{ width: '100%', border: '1px solid #cbd5e1', borderRadius: '8px', padding: '8px', fontSize: '12px', lineHeight: 1.4, boxSizing: 'border-box', color: '#0c2941', background: '#ffffff' }}
+              />
             </div>
           )}
 
@@ -800,36 +949,11 @@ export default function SkiPhotoRegisterPanel({
               Bekreft og velg felt fra bildet
             </div>
             <div style={{ fontSize: '11px', color: '#64748b' }}>
-              Kun avhukede felt legges inn i registreringsskjemaet. Ukjente verdier forblir tomme. Spenn, vekt og år gjettes aldri.
+              Kun avhukede felt legges inn i registreringsskjemaet. Modell, lengde og spenn gjettes aldri fra etiketten.
             </div>
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-            {/* Disiplin */}
-            <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '8px', alignItems: 'center' }}>
-              <input
-                type="checkbox"
-                aria-label="Bruk disiplin"
-                checked={Boolean(selectedFlags.discipline && draft.discipline)}
-                disabled={!draft.discipline}
-                onChange={() => toggleFlag('discipline')}
-                style={{ width: '18px', height: '18px', accentColor: '#0c2941' }}
-              />
-              <div>
-                <label style={labelStyle}>Disiplin</label>
-                <select
-                  value={draft.discipline}
-                  onChange={(e) => updateDraftField('discipline', e.target.value)}
-                  style={inputStyle}
-                >
-                  <option value="">Ukjent (la stå uendret)</option>
-                  {ALLOWED_SKI_PHOTO_DISCIPLINES.map((d) => (
-                    <option key={d} value={d}>{DISCIPLINE_LABELS[d]}</option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
             {/* Merke */}
             <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '8px', alignItems: 'center' }}>
               <input
@@ -864,38 +988,87 @@ export default function SkiPhotoRegisterPanel({
                 style={{ width: '18px', height: '18px', accentColor: '#0c2941' }}
               />
               <div>
-                <label style={labelStyle}>Modell</label>
+                <label style={labelStyle}>Modell (gjettes aldri)</label>
                 <input
                   type="text"
                   maxLength={100}
                   value={draft.model}
                   onChange={(e) => updateDraftField('model', e.target.value)}
-                  placeholder="Tomt hvis ikke synlig"
+                  placeholder="Fyll inn modell manuelt hvis ukjent"
                   style={inputStyle}
                 />
               </div>
             </div>
 
-            {/* Variant */}
+            {/* Variant / føre & Slip (adskilt fra modell!) */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '8px' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '8px', alignItems: 'center' }}>
+                <input
+                  type="checkbox"
+                  aria-label="Bruk variant"
+                  checked={Boolean(selectedFlags.variant && draft.variant)}
+                  disabled={!draft.variant}
+                  onChange={() => toggleFlag('variant')}
+                  style={{ width: '18px', height: '18px', accentColor: '#0c2941' }}
+                />
+                <div>
+                  <label style={labelStyle}>Variant / føre</label>
+                  <input
+                    type="text"
+                    maxLength={60}
+                    value={draft.variant}
+                    onChange={(e) => updateDraftField('variant', e.target.value)}
+                    placeholder="F.eks. COLD, PLUS"
+                    style={inputStyle}
+                  />
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '8px', alignItems: 'center' }}>
+                <input
+                  type="checkbox"
+                  aria-label="Bruk slipkode"
+                  checked={Boolean(selectedFlags.grind && draft.grind)}
+                  disabled={!draft.grind}
+                  onChange={() => toggleFlag('grind')}
+                  style={{ width: '18px', height: '18px', accentColor: '#0c2941' }}
+                />
+                <div>
+                  <label style={labelStyle}>Slip / struktur</label>
+                  <input
+                    type="text"
+                    maxLength={30}
+                    value={draft.grind}
+                    onChange={(e) => updateDraftField('grind', e.target.value)}
+                    placeholder="F.eks. CW1"
+                    style={inputStyle}
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Disiplin */}
             <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '8px', alignItems: 'center' }}>
               <input
                 type="checkbox"
-                aria-label="Bruk variant"
-                checked={Boolean(selectedFlags.variant && draft.variant)}
-                disabled={!draft.variant}
-                onChange={() => toggleFlag('variant')}
+                aria-label="Bruk disiplin"
+                checked={Boolean(selectedFlags.discipline && draft.discipline)}
+                disabled={!draft.discipline}
+                onChange={() => toggleFlag('discipline')}
                 style={{ width: '18px', height: '18px', accentColor: '#0c2941' }}
               />
               <div>
-                <label style={labelStyle}>Variant (valgfritt)</label>
-                <input
-                  type="text"
-                  maxLength={60}
-                  value={draft.variant}
-                  onChange={(e) => updateDraftField('variant', e.target.value)}
-                  placeholder="F.eks. Plus 902, Cold, Gen S"
+                <label style={labelStyle}>Disiplin</label>
+                <select
+                  value={draft.discipline}
+                  onChange={(e) => updateDraftField('discipline', e.target.value)}
                   style={inputStyle}
-                />
+                >
+                  <option value="">Ukjent (la stå uendret)</option>
+                  {ALLOWED_SKI_PHOTO_DISCIPLINES.map((d) => (
+                    <option key={d} value={d}>{DISCIPLINE_LABELS[d]}</option>
+                  ))}
+                </select>
               </div>
             </div>
 
@@ -987,6 +1160,62 @@ export default function SkiPhotoRegisterPanel({
             </div>
           </div>
 
+          {/* Valgfri Google Gemini-utfylling som eget aktivt valg */}
+          <div style={{ background: '#f0f9ff', border: '1px solid #bae6fd', borderRadius: '10px', padding: '10px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+            <div style={{ fontSize: '11px', color: '#0c2941', lineHeight: 1.45 }}>
+              <strong>Valgfri sky-utfylling:</strong> Hvis etiketten fortsatt mangler detaljer, kan du sende det komprimerte bildet (uten EXIF) til <strong>Google Gemini</strong>. Lokale treff beholdes.
+            </div>
+            {canUseCloud ? (
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={handleRunOptionalGemini}
+                  style={{
+                    minHeight: '44px',
+                    background: '#ffffff',
+                    color: '#0c2941',
+                    border: '1.5px solid #0284c7',
+                    borderRadius: '10px',
+                    padding: '8px 12px',
+                    fontSize: '12px',
+                    fontWeight: '700',
+                    cursor: isBusy ? 'wait' : 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px'
+                  }}
+                >
+                  {geminiBusy ? <RefreshCw size={14} color="#0284c7" /> : <Search size={14} color="#0284c7" />}
+                  <span>
+                    {geminiBusy
+                      ? `Analyserer med Gemini... (${elapsedSec} s)`
+                      : (analysisMeta.foundAny ? 'Utfyll med Gemini (valgfritt)' : 'Prøv Google Gemini (valgfritt)')}
+                  </span>
+                </button>
+                {geminiBusy && (
+                  <button
+                    type="button"
+                    onClick={handleAbortActive}
+                    style={{ minHeight: '44px', background: '#ffffff', color: '#b91c1c', border: '1px solid #fecaca', borderRadius: '10px', padding: '8px 12px', fontSize: '12px', fontWeight: '700', cursor: 'pointer' }}
+                  >
+                    Avbryt
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div style={{ fontSize: '11px', color: '#475569', display: 'flex', alignItems: 'center', gap: '5px' }}>
+                <Lock size={13} />
+                <span>Logg inn med konto for valgfri Gemini-utfylling. Ingen filer sendes i demo/lokal modus.</span>
+              </div>
+            )}
+            {geminiErrorMsg && (
+              <div style={{ fontSize: '12px', color: '#991b1b', fontWeight: '700', lineHeight: 1.4 }}>
+                {geminiErrorMsg}
+              </div>
+            )}
+          </div>
+
           {/* Valgfri lokal katalogmatch (maks 3, ingen tvunget match) */}
           {draft.discipline !== 'alpint' && draft.discipline !== 'topptur' && (
             <div style={{ borderTop: '1px solid #e2e8f0', paddingTop: '10px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
@@ -998,7 +1227,7 @@ export default function SkiPhotoRegisterPanel({
                 <div style={{ fontSize: '12px', color: '#64748b' }}>Søker i lokal produktkatalog...</div>
               ) : catalogMatches.length === 0 ? (
                 <div style={{ fontSize: '12px', color: '#64748b' }}>
-                  Ingen tydelige treff i katalogen. Du kan bruke de avleste feltene eller fylle inn manuelt.
+                  Ingen tydelige treff i katalogen. Du kan bruke de bekreftede feltene eller fylle inn manuelt.
                 </div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
@@ -1073,7 +1302,7 @@ export default function SkiPhotoRegisterPanel({
             </div>
           )}
 
-          {/* Handlingsknapper (lagrer IKKE paret ennå!) */}
+          {/* Handlingsknapper (lagrer IKKE skiparet ennå) */}
           <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', paddingTop: '4px' }}>
             <button
               type="button"
@@ -1100,8 +1329,8 @@ export default function SkiPhotoRegisterPanel({
             </button>
             <button
               type="button"
-              onClick={handleAnalyze}
-              disabled={analyzing || !canUseCloud}
+              disabled={isBusy}
+              onClick={handleRunLocalOcr}
               style={{
                 minHeight: '46px',
                 background: '#ffffff',
@@ -1114,11 +1343,11 @@ export default function SkiPhotoRegisterPanel({
                 cursor: 'pointer'
               }}
             >
-              Analyser på nytt
+              Les lokalt på nytt
             </button>
             <button
               type="button"
-              onClick={onCancel}
+              onClick={() => { handleAbortActive(); onCancel(); }}
               style={{
                 minHeight: '46px',
                 background: '#f1f5f9',

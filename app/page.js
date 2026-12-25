@@ -7735,6 +7735,7 @@ export default function Home() {
                     if (chosen.model !== undefined && chosen.model !== "") base.model = chosen.model;
                     if (chosen.discipline) base.discipline = chosen.discipline;
                     if (targetDisc === "langrenn" && chosen.type) base.type = chosen.type;
+                    if (targetDisc === "langrenn" && chosen.grind !== undefined && chosen.grind !== "") base.grind = chosen.grind;
                     if (targetDisc !== "langrenn" && chosen.alpineCategory) base.alpineCategory = chosen.alpineCategory;
                     if (chosen.lengthCm !== undefined && chosen.lengthCm !== "") base.lengthCm = chosen.lengthCm;
                     if (chosen.season !== undefined && chosen.season !== "") base.season = chosen.season;
