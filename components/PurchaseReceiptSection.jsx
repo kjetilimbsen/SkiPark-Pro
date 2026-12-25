@@ -17,6 +17,7 @@ import {
   isValidReceiptPathForUser,
   validateReceiptFileMeta,
   detectReceiptMimeFromBytes,
+  buildReceiptPrefillDraft,
   renderRedactedImageBlob,
   renderPurchaseSummaryPngBlob
 } from '../lib/purchaseHistory';
@@ -35,7 +36,8 @@ import {
   FileText,
   ImageIcon,
   RefreshCw,
-  Info
+  Info,
+  Camera
 } from './Icons';
 
 const inputStyle = {
@@ -57,6 +59,94 @@ const labelStyle = {
   display: 'block',
   marginBottom: '4px'
 };
+
+// Gjenbrukbar lokal validering (type, størrelse, magiske bytes) uten opplasting eller logging
+export async function validateReceiptFileLocal(file) {
+  if (!file) throw new Error('Ingen fil valgt.');
+  const metaCheck = validateReceiptFileMeta({
+    sizeBytes: file.size,
+    mimeType: String(file.type || '').toLowerCase()
+  });
+  if (!metaCheck.ok) {
+    throw new Error(metaCheck.error);
+  }
+  const buf = new Uint8Array(await file.arrayBuffer());
+  const detected = detectReceiptMimeFromBytes(buf);
+  if (!detected || !ALLOWED_RECEIPT_MIME_TYPES.includes(detected)) {
+    throw new Error('Filinnholdet ser ikke ut til å være en gyldig JPEG, PNG, WebP eller PDF.');
+  }
+  if (file.type && file.type.toLowerCase() !== detected) {
+    throw new Error('Filtype stemmer ikke med filens faktiske innhold.');
+  }
+  return { detected, sizeBytes: buf.byteLength };
+}
+
+// Gjenbrukbar privat opplasting til Supabase Storage under eierens faktiske ski-ID
+export async function uploadPrivateReceiptToStorage({ supabase, user, skiId, file, detectedMime, sizeBytes }) {
+  if (!supabase || !user?.id || !skiId || !file) {
+    throw new Error('Mangler innlogging eller skipar-ID for privat kvitteringslagring.');
+  }
+  const mime = detectedMime || String(file.type || '').toLowerCase();
+  if (!ALLOWED_RECEIPT_MIME_TYPES.includes(mime)) {
+    throw new Error('Ugyldig filtype. Last opp JPEG, PNG, WebP eller PDF.');
+  }
+  const finalSize = typeof sizeBytes === 'number' && sizeBytes > 0 ? sizeBytes : file.size;
+  if (!finalSize || finalSize > MAX_RECEIPT_BYTES) {
+    throw new Error('Filen er tom eller for stor (maks 8 MB).');
+  }
+  const newPath = buildReceiptStoragePath(user.id, skiId, mime, makeUuid());
+  const { error: uploadError } = await supabase.storage
+    .from(RECEIPT_BUCKET)
+    .upload(newPath, file, {
+      contentType: mime,
+      upsert: false,
+      cacheControl: '0'
+    });
+  if (uploadError) {
+    const msg = String(uploadError.message || '');
+    if (/bucket/i.test(msg) || /not found/i.test(msg)) {
+      throw new Error('Privat lagringsbøtte «ski-receipts» er ikke opprettet i Supabase ennå. Kjør SQL-migrasjonen først.');
+    }
+    throw new Error('Kunne ikke laste opp kvittering: ' + msg);
+  }
+  return {
+    path: newPath,
+    mimeType: mime,
+    fileName: sanitizeStorageFileName(file.name),
+    sizeBytes: finalSize,
+    uploadedAt: new Date().toISOString()
+  };
+}
+
+// Gjenbrukbart kall mot /api/receipt/parse (kun etter eksplisitt brukervalg, null logging av innhold)
+export async function parseReceiptWithGemini({ supabase, file }) {
+  if (!supabase) {
+    throw new Error('Logg inn med Supabase-konto for å bruke automatisk kvitteringslesing.');
+  }
+  if (!file) {
+    throw new Error('Velg en kvittering først.');
+  }
+  if (file.size > MAX_RECEIPT_BYTES) {
+    throw new Error('Filen er for stor for automatisk lesing (maks 8 MB).');
+  }
+  const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
+  const accessToken = sessionData?.session?.access_token;
+  if (sessionErr || !accessToken) {
+    throw new Error('Fant ingen gyldig innloggingssesjon. Logg inn på nytt.');
+  }
+  const fd = new FormData();
+  fd.append('file', file);
+  const res = await fetch('/api/receipt/parse', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${accessToken}` },
+    body: fd
+  });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok || !payload?.ok) {
+    throw new Error(payload?.error || 'Kvitteringslesing feilet.');
+  }
+  return payload;
+}
 
 // Gjenbrukbar skjemaseksjon for registrering og redigering (alle disipliner)
 export function PurchaseHistoryFields({ data, onChange, defaultOpen = false, summaryLabel = 'Kjøp og historikk (valgfritt)' }) {
@@ -333,25 +423,6 @@ export function ReceiptVaultAndRedaction({ ski, supabase, user, isCloudMode, onU
     clearPreview();
   };
 
-  const validateAndReadFile = async (file) => {
-    const metaCheck = validateReceiptFileMeta({
-      sizeBytes: file.size,
-      mimeType: String(file.type || '').toLowerCase()
-    });
-    if (!metaCheck.ok) {
-      throw new Error(metaCheck.error);
-    }
-    const buf = new Uint8Array(await file.arrayBuffer());
-    const detected = detectReceiptMimeFromBytes(buf);
-    if (!detected || !ALLOWED_RECEIPT_MIME_TYPES.includes(detected)) {
-      throw new Error('Filinnholdet ser ikke ut til å være en gyldig JPEG, PNG, WebP eller PDF.');
-    }
-    if (file.type && file.type.toLowerCase() !== detected) {
-      throw new Error('Filtype stemmer ikke med filens faktiske innhold.');
-    }
-    return { detected, sizeBytes: buf.byteLength };
-  };
-
   const handleFileSelected = async (e) => {
     const file = e.target.files?.[0];
     if (e.target) e.target.value = '';
@@ -365,7 +436,7 @@ export function ReceiptVaultAndRedaction({ ski, supabase, user, isCloudMode, onU
 
     setBusy(true);
     try {
-      const { detected, sizeBytes } = await validateAndReadFile(file);
+      const { detected, sizeBytes } = await validateReceiptFileLocal(file);
 
       // Hold kun en midlertidig lokal referanse i minne for evt. lesing/sladding (aldri i localStorage)
       const localObjUrl = URL.createObjectURL(file);
@@ -379,31 +450,15 @@ export function ReceiptVaultAndRedaction({ ski, supabase, user, isCloudMode, onU
       }
 
       const oldPath = receiptMeta?.path || null;
-      const newPath = buildReceiptStoragePath(user.id, ski.id, detected, makeUuid());
-
-      const { error: uploadError } = await supabase.storage
-        .from(RECEIPT_BUCKET)
-        .upload(newPath, file, {
-          contentType: detected,
-          upsert: false,
-          cacheControl: '0'
-        });
-
-      if (uploadError) {
-        const msg = String(uploadError.message || '');
-        if (/bucket/i.test(msg) || /not found/i.test(msg)) {
-          throw new Error('Privat lagringsbøtte «ski-receipts» er ikke opprettet i Supabase ennå. Kjør SQL-migrasjonen først.');
-        }
-        throw new Error('Kunne ikke laste opp kvittering: ' + msg);
-      }
-
-      const newMeta = {
-        path: newPath,
-        mimeType: detected,
-        fileName: sanitizeStorageFileName(file.name),
-        sizeBytes,
-        uploadedAt: new Date().toISOString()
-      };
+      const newMeta = await uploadPrivateReceiptToStorage({
+        supabase,
+        user,
+        skiId: ski.id,
+        file,
+        detectedMime: detected,
+        sizeBytes
+      });
+      const newPath = newMeta.path;
 
       onUpdateSki({
         ...ski,
@@ -504,12 +559,6 @@ export function ReceiptVaultAndRedaction({ ski, supabase, user, isCloudMode, onU
 
     setParsing(true);
     try {
-      const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
-      const accessToken = sessionData?.session?.access_token;
-      if (sessionErr || !accessToken) {
-        throw new Error('Fant ingen gyldig innloggingssesjon. Logg inn på nytt.');
-      }
-
       let fileToSend = tempFile;
       if (!fileToSend && receiptMeta?.path) {
         if (!isValidReceiptPathForUser(receiptMeta.path, user.id)) {
@@ -529,24 +578,7 @@ export function ReceiptVaultAndRedaction({ ski, supabase, user, isCloudMode, onU
         throw new Error('Last opp eller velg en kvittering først.');
       }
 
-      if (fileToSend.size > MAX_RECEIPT_BYTES) {
-        throw new Error('Filen er for stor for automatisk lesing (maks 8 MB).');
-      }
-
-      const fd = new FormData();
-      fd.append('file', fileToSend);
-
-      const res = await fetch('/api/receipt/parse', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${accessToken}` },
-        body: fd
-      });
-
-      const payload = await res.json().catch(() => ({}));
-      if (!res.ok || !payload?.ok) {
-        throw new Error(payload?.error || 'Kvitteringslesing feilet.');
-      }
-
+      const payload = await parseReceiptWithGemini({ supabase, file: fileToSend });
       setParseResult(payload);
       const f = payload.fields || {};
       setReviewDraft({
@@ -1275,6 +1307,462 @@ export function ReceiptVaultAndRedaction({ ski, supabase, user, isCloudMode, onU
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+// Gjenbrukbart panel for kvittering som inngang i «Registrer skipar» (alle disipliner)
+// Laster ALDRI opp til kontoen og sender ALDRI til Gemini før brukeren aktivt velger «Les kvittering» / lagrer paret.
+export function ReceiptRegisterPanel({
+  isCloudMode,
+  supabase,
+  user,
+  currentDiscipline = 'langrenn',
+  pendingReceipt,
+  onPendingReceiptChange,
+  onApplyFields,
+  onCancel
+}) {
+  const cameraInputRef = useRef(null);
+  const fileInputRef = useRef(null);
+
+  const [errorMsg, setErrorMsg] = useState('');
+  const [validating, setValidating] = useState(false);
+  const [parsing, setParsing] = useState(false);
+  const [parseResult, setParseResult] = useState(null);
+  const [selectedItemIdx, setSelectedItemIdx] = useState(0);
+  const [draft, setDraft] = useState(null);
+  const [accept, setAccept] = useState({
+    brand: false,
+    model: false,
+    discipline: false,
+    type: false,
+    lengthCm: false,
+    purchaseDate: false,
+    purchaseStore: false,
+    purchasePrice: false,
+    season: false
+  });
+
+  // Nullstill gjennomgang når fil fjernes eller kontomodus endres
+  useEffect(() => {
+    if (!pendingReceipt) {
+      setParseResult(null);
+      setSelectedItemIdx(0);
+      setDraft(null);
+    }
+  }, [pendingReceipt]);
+
+  const loadDraftFromResult = (payload, idx) => {
+    const items = Array.isArray(payload?.items) ? payload.items : [];
+    const chosen = items.length > 0 ? items[Math.max(0, Math.min(idx, items.length - 1))] : null;
+    const nextDraft = buildReceiptPrefillDraft({
+      fields: payload?.fields || {},
+      selectedItem: chosen,
+      fallbackDiscipline: currentDiscipline
+    });
+    setDraft(nextDraft);
+    setAccept({
+      brand: Boolean(nextDraft.brand),
+      model: Boolean(nextDraft.model),
+      discipline: Boolean(chosen?.discipline),
+      type: Boolean(nextDraft.discipline === 'langrenn' && chosen?.style),
+      lengthCm: Boolean(nextDraft.lengthCm),
+      purchaseDate: Boolean(nextDraft.purchaseDate),
+      purchaseStore: Boolean(nextDraft.purchaseStore),
+      purchasePrice: Boolean(nextDraft.purchasePrice),
+      season: Boolean(nextDraft.season)
+    });
+  };
+
+  const handlePickFile = async (e) => {
+    const file = e.target.files?.[0];
+    if (e.target) e.target.value = '';
+    if (!file || !isCloudMode) return;
+
+    setErrorMsg('');
+    setParseResult(null);
+    setDraft(null);
+    setValidating(true);
+    try {
+      const { detected, sizeBytes } = await validateReceiptFileLocal(file);
+      const objectUrl = detected !== 'application/pdf' ? URL.createObjectURL(file) : '';
+      onPendingReceiptChange({
+        file,
+        detectedMime: detected,
+        sizeBytes,
+        fileName: sanitizeStorageFileName(file.name),
+        objectUrl
+      });
+    } catch (err) {
+      setErrorMsg(err?.message || 'Kunne ikke bruke valgt fil.');
+    } finally {
+      setValidating(false);
+    }
+  };
+
+  const handleReadReceipt = async () => {
+    if (!isCloudMode || !supabase || !user?.id) {
+      setErrorMsg('Logg inn med en konto for å lese kvitteringen automatisk.');
+      return;
+    }
+    if (!pendingReceipt?.file) {
+      setErrorMsg('Velg et bilde eller en PDF først.');
+      return;
+    }
+    setErrorMsg('');
+    setParsing(true);
+    try {
+      const payload = await parseReceiptWithGemini({ supabase, file: pendingReceipt.file });
+      setParseResult(payload);
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      setSelectedItemIdx(0);
+      loadDraftFromResult(payload, 0);
+      if (items.length === 0 && !payload.fields?.purchaseDate && !payload.fields?.purchaseStore && payload.fields?.purchasePrice === null) {
+        setErrorMsg('Fant ingen tydelige skidata eller kjøpsfelt på kvitteringen. Du kan redigere feltene under eller fortsette manuelt.');
+      }
+    } catch (err) {
+      setErrorMsg(err?.message || 'Klarte ikke å lese kvitteringen. Du kan fortsette manuelt.');
+    } finally {
+      setParsing(false);
+    }
+  };
+
+  const handleConfirmApply = () => {
+    if (!draft) return;
+    const chosen = {};
+    if (accept.brand) chosen.brand = String(draft.brand || '').trim();
+    if (accept.model) chosen.model = String(draft.model || '').trim();
+    if (accept.discipline) chosen.discipline = draft.discipline;
+    if (accept.type && draft.discipline === 'langrenn') chosen.type = draft.type;
+    if (accept.lengthCm) chosen.lengthCm = String(draft.lengthCm || '').trim();
+    if (accept.purchaseDate) chosen.purchaseDate = String(draft.purchaseDate || '').trim();
+    if (accept.purchaseStore) chosen.purchaseStore = String(draft.purchaseStore || '').trim();
+    if (accept.purchasePrice) chosen.purchasePrice = String(draft.purchasePrice || '').trim();
+    if (accept.season) chosen.season = String(draft.season || '').trim();
+    onApplyFields(chosen);
+  };
+
+  const items = Array.isArray(parseResult?.items) ? parseResult.items : [];
+  const isPdf = pendingReceipt?.detectedMime === 'application/pdf';
+
+  return (
+    <div style={{ background: '#f8fafc', border: '1.5px solid #cbd5e1', borderRadius: '14px', padding: '14px', marginBottom: '14px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '7px', fontSize: '15px', fontWeight: '800', color: '#0c2941' }}>
+          <FileText size={17} color="#0d9488" />
+          <span>Skann kvittering</span>
+        </div>
+        <button
+          type="button"
+          onClick={onCancel}
+          aria-label="Lukk kvitteringsskanning"
+          style={{ minWidth: '44px', minHeight: '44px', background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '10px', color: '#334155', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer' }}
+        >
+          <X size={16} />
+        </button>
+      </div>
+
+      {!isCloudMode ? (
+        <div style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '12px', padding: '12px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+          <div style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', fontSize: '13px', color: '#0c2941', lineHeight: 1.45 }}>
+            <Lock size={16} color="#0d9488" style={{ flexShrink: 0, marginTop: '2px' }} />
+            <div>
+              <strong>Krever innlogget konto.</strong> I demo- og lokal modus sendes ingen filer til lesing, og kvitteringer lagres ikke privat. Logg inn for å skanne og lagre kvittering trygt.
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onCancel}
+            style={{ minHeight: '44px', background: '#0c2941', color: '#ffffff', border: 'none', borderRadius: '10px', padding: '10px 14px', fontSize: '13px', fontWeight: '700', cursor: 'pointer' }}
+          >
+            Fortsett manuelt
+          </button>
+        </div>
+      ) : (
+        <>
+          <input
+            ref={cameraInputRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
+            style={{ display: 'none' }}
+            onChange={handlePickFile}
+          />
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/jpeg,image/png,image/webp,application/pdf"
+            style={{ display: 'none' }}
+            onChange={handlePickFile}
+          />
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '8px' }}>
+            <button
+              type="button"
+              disabled={validating || parsing}
+              onClick={() => cameraInputRef.current?.click()}
+              style={{ minHeight: '46px', background: '#0c2941', color: '#ffffff', border: 'none', borderRadius: '10px', padding: '10px 12px', fontSize: '13px', fontWeight: '700', cursor: (validating || parsing) ? 'wait' : 'pointer', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '7px' }}
+            >
+              <Camera size={16} color="#2dd4bf" />
+              <span>Ta bilde (kamera)</span>
+            </button>
+            <button
+              type="button"
+              disabled={validating || parsing}
+              onClick={() => fileInputRef.current?.click()}
+              style={{ minHeight: '46px', background: '#ffffff', color: '#0c2941', border: '1.5px solid #0c2941', borderRadius: '10px', padding: '10px 12px', fontSize: '13px', fontWeight: '700', cursor: (validating || parsing) ? 'wait' : 'pointer', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '7px' }}
+            >
+              <Upload size={16} color="#0d9488" />
+              <span>Velg bilde / PDF</span>
+            </button>
+          </div>
+
+          <div style={{ fontSize: '12px', color: '#475569', lineHeight: 1.45, display: 'flex', alignItems: 'flex-start', gap: '7px' }}>
+            <Info size={14} color="#0d9488" style={{ flexShrink: 0, marginTop: '2px' }} />
+            <span>
+              JPEG, PNG, WebP eller PDF (maks 8 MB). Filen sendes <strong>ikke</strong> før du trykker «Les kvittering». Da sendes den til Gemini via serveren for å foreslå skidata og kjøpsinfo. Innhold logges ikke, og ingenting lagres på kontoen før du lagrer skiparet.
+            </span>
+          </div>
+
+          {pendingReceipt && (
+            <div style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '12px', padding: '12px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '7px', fontSize: '13px', fontWeight: '700', color: '#0c2941', minWidth: 0 }}>
+                  {isPdf ? <FileText size={16} color="#0d9488" /> : <ImageIcon size={16} color="#0d9488" />}
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{pendingReceipt.fileName}</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={parsing}
+                  onClick={() => onPendingReceiptChange(null)}
+                  style={{ minHeight: '44px', background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '8px', padding: '6px 10px', fontSize: '12px', fontWeight: '700', color: '#475569', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                >
+                  <Trash2 size={14} />
+                  <span>Fjern fil</span>
+                </button>
+              </div>
+
+              {!isPdf && pendingReceipt.objectUrl && (
+                <img
+                  src={pendingReceipt.objectUrl}
+                  alt="Forhåndsvisning av valgt kvittering"
+                  style={{ width: '100%', maxHeight: '220px', objectFit: 'contain', borderRadius: '8px', border: '1px solid #e2e8f0', background: '#f8fafc' }}
+                />
+              )}
+
+              <button
+                type="button"
+                disabled={parsing}
+                onClick={handleReadReceipt}
+                style={{ minHeight: '46px', background: '#0d9488', color: '#ffffff', border: 'none', borderRadius: '10px', padding: '10px 14px', fontSize: '14px', fontWeight: '700', cursor: parsing ? 'wait' : 'pointer', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '7px' }}
+              >
+                <RefreshCw size={15} />
+                <span>{parsing ? 'Leser kvittering...' : (parseResult ? 'Les kvittering på nytt' : 'Les kvittering')}</span>
+              </button>
+
+              <div style={{ fontSize: '11px', color: '#64748b' }}>
+                Originalkvitteringen holdes kun i minne nå og lastes opp privat først når du lagrer skiparet.
+              </div>
+            </div>
+          )}
+
+          {errorMsg && (
+            <div style={{ background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '10px', padding: '10px 12px', fontSize: '13px', color: '#991b1b', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              <div style={{ display: 'flex', alignItems: 'flex-start', gap: '7px', fontWeight: '600' }}>
+                <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: '1px' }} />
+                <span>{errorMsg}</span>
+              </div>
+              <button
+                type="button"
+                onClick={onCancel}
+                style={{ minHeight: '44px', alignSelf: 'flex-start', background: '#ffffff', color: '#0c2941', border: '1px solid #cbd5e1', borderRadius: '8px', padding: '6px 12px', fontSize: '12px', fontWeight: '700', cursor: 'pointer' }}
+              >
+                Fortsett manuelt
+              </button>
+            </div>
+          )}
+
+          {parseResult && draft && (
+            <div style={{ background: '#ffffff', border: '1.5px solid #0d9488', borderRadius: '12px', padding: '12px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              <div>
+                <div style={{ fontSize: '14px', fontWeight: '800', color: '#0c2941', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <ShieldCheck size={16} color="#0d9488" />
+                  <span>Forhåndsvis og bekreft forslag</span>
+                </div>
+                <div style={{ fontSize: '12px', color: '#475569', marginTop: '2px' }}>
+                  {parseResult.uncertain
+                    ? 'Kvitteringen var delvis uklar. Kontroller alle felt før du fyller ut skjemaet.'
+                    : 'Alle felt kan redigeres. Sesong gjettes aldri fra kjøpsdato.'}
+                </div>
+              </div>
+
+              {items.length > 1 && (
+                <div style={{ background: '#f0fdfa', border: '1px solid #99f6e4', borderRadius: '10px', padding: '10px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  <div style={{ fontSize: '12px', fontWeight: '800', color: '#0f766e' }}>
+                    Fant {items.length} skipar på kvitteringen. Velg ett par å fylle inn:
+                  </div>
+                  {items.map((item, idx) => {
+                    const checked = idx === selectedItemIdx;
+                    return (
+                      <label
+                        key={`${idx}-${item.label}`}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '8px',
+                          minHeight: '44px',
+                          padding: '8px 10px',
+                          borderRadius: '8px',
+                          background: checked ? '#ffffff' : 'transparent',
+                          border: checked ? '1.5px solid #0d9488' : '1px solid #cbd5e1',
+                          cursor: 'pointer',
+                          fontSize: '13px',
+                          color: '#0c2941'
+                        }}
+                      >
+                        <input
+                          type="radio"
+                          name="receipt_selected_item"
+                          checked={checked}
+                          onChange={() => {
+                            setSelectedItemIdx(idx);
+                            loadDraftFromResult(parseResult, idx);
+                          }}
+                        />
+                        <span style={{ fontWeight: checked ? '700' : '500', flex: 1 }}>
+                          {item.label}
+                          {item.purchasePrice !== null && item.purchasePrice !== undefined ? ` • ${formatPriceNok(item.purchasePrice)}` : ''}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '8px' }}>
+                  <div>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '6px', ...labelStyle }}>
+                      <input type="checkbox" checked={accept.brand} onChange={(e) => setAccept((p) => ({ ...p, brand: e.target.checked }))} />
+                      <span>Merke</span>
+                    </label>
+                    <input type="text" value={draft.brand} onChange={(e) => { setDraft((d) => ({ ...d, brand: e.target.value })); setAccept((p) => ({ ...p, brand: true })); }} placeholder="Ikke funnet" style={inputStyle} />
+                  </div>
+                  <div>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '6px', ...labelStyle }}>
+                      <input type="checkbox" checked={accept.model} onChange={(e) => setAccept((p) => ({ ...p, model: e.target.checked }))} />
+                      <span>Modell</span>
+                    </label>
+                    <input type="text" value={draft.model} onChange={(e) => { setDraft((d) => ({ ...d, model: e.target.value })); setAccept((p) => ({ ...p, model: true })); }} placeholder="Ikke funnet" style={inputStyle} />
+                  </div>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: '8px' }}>
+                  <div>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '6px', ...labelStyle }}>
+                      <input type="checkbox" checked={accept.discipline} onChange={(e) => setAccept((p) => ({ ...p, discipline: e.target.checked }))} />
+                      <span>Disiplin</span>
+                    </label>
+                    <select
+                      value={draft.discipline}
+                      onChange={(e) => {
+                        const nextDisc = e.target.value;
+                        setDraft((d) => ({
+                          ...d,
+                          discipline: nextDisc,
+                          type: nextDisc === 'langrenn' ? (d.type === 'Skate' || d.type === 'Felleski' ? d.type : 'Klassisk') : (nextDisc === 'topptur' ? 'Topptur' : 'Alpint')
+                        }));
+                        setAccept((p) => ({ ...p, discipline: true }));
+                      }}
+                      style={inputStyle}
+                    >
+                      <option value="langrenn">Langrenn</option>
+                      <option value="alpint">Alpint</option>
+                      <option value="topptur">Topptur</option>
+                    </select>
+                  </div>
+
+                  {draft.discipline === 'langrenn' && (
+                    <div>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: '6px', ...labelStyle }}>
+                        <input type="checkbox" checked={accept.type} onChange={(e) => setAccept((p) => ({ ...p, type: e.target.checked }))} />
+                        <span>Stilart</span>
+                      </label>
+                      <select
+                        value={draft.type}
+                        onChange={(e) => { setDraft((d) => ({ ...d, type: e.target.value })); setAccept((p) => ({ ...p, type: true })); }}
+                        style={inputStyle}
+                      >
+                        <option value="Klassisk">Klassisk</option>
+                        <option value="Skate">Skate</option>
+                        <option value="Felleski">Felleski</option>
+                      </select>
+                    </div>
+                  )}
+
+                  <div>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '6px', ...labelStyle }}>
+                      <input type="checkbox" checked={accept.lengthCm} onChange={(e) => setAccept((p) => ({ ...p, lengthCm: e.target.checked }))} />
+                      <span>Lengde (cm)</span>
+                    </label>
+                    <input type="text" inputMode="decimal" value={draft.lengthCm} onChange={(e) => { setDraft((d) => ({ ...d, lengthCm: e.target.value })); setAccept((p) => ({ ...p, lengthCm: true })); }} placeholder="Ikke funnet" style={inputStyle} />
+                  </div>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: '8px' }}>
+                  <div>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '6px', ...labelStyle }}>
+                      <input type="checkbox" checked={accept.purchaseDate} onChange={(e) => setAccept((p) => ({ ...p, purchaseDate: e.target.checked }))} />
+                      <span>Kjøpsdato</span>
+                    </label>
+                    <input type="date" value={draft.purchaseDate} onChange={(e) => { setDraft((d) => ({ ...d, purchaseDate: e.target.value })); setAccept((p) => ({ ...p, purchaseDate: true })); }} style={inputStyle} />
+                  </div>
+                  <div>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '6px', ...labelStyle }}>
+                      <input type="checkbox" checked={accept.purchaseStore} onChange={(e) => setAccept((p) => ({ ...p, purchaseStore: e.target.checked }))} />
+                      <span>Butikk</span>
+                    </label>
+                    <input type="text" value={draft.purchaseStore} onChange={(e) => { setDraft((d) => ({ ...d, purchaseStore: e.target.value })); setAccept((p) => ({ ...p, purchaseStore: true })); }} placeholder="Ikke funnet" style={inputStyle} />
+                  </div>
+                  <div>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '6px', ...labelStyle }}>
+                      <input type="checkbox" checked={accept.purchasePrice} onChange={(e) => setAccept((p) => ({ ...p, purchasePrice: e.target.checked }))} />
+                      <span>Pris (kr)</span>
+                    </label>
+                    <input type="text" inputMode="decimal" value={draft.purchasePrice} onChange={(e) => { setDraft((d) => ({ ...d, purchasePrice: e.target.value })); setAccept((p) => ({ ...p, purchasePrice: true })); }} placeholder="Ikke funnet" style={inputStyle} />
+                  </div>
+                  <div>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '6px', ...labelStyle }}>
+                      <input type="checkbox" checked={accept.season} onChange={(e) => setAccept((p) => ({ ...p, season: e.target.checked }))} />
+                      <span>Sesong (trykt)</span>
+                    </label>
+                    <input type="text" value={draft.season} onChange={(e) => { setDraft((d) => ({ ...d, season: e.target.value })); setAccept((p) => ({ ...p, season: true })); }} placeholder="Gjettes ikke" style={inputStyle} />
+                  </div>
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  onClick={handleConfirmApply}
+                  style={{ minHeight: '46px', flex: '1 1 180px', background: '#0c2941', color: '#ffffff', border: 'none', borderRadius: '10px', padding: '10px 14px', fontSize: '14px', fontWeight: '700', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
+                >
+                  <Check size={16} color="#2dd4bf" />
+                  <span>Bruk valgte felt i skjemaet</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onCancel}
+                  style={{ minHeight: '46px', background: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '10px 14px', fontSize: '13px', fontWeight: '700', cursor: 'pointer' }}
+                >
+                  Avbryt / bruk manuelt
+                </button>
+              </div>
+            </div>
+          )}
+        </>
+      )}
     </div>
   );
 }

@@ -9,7 +9,9 @@ import LandingPage from '../components/LandingPage';
 import {
   PurchaseHistoryFields,
   PurchaseHistorySummary,
-  ReceiptVaultAndRedaction
+  ReceiptVaultAndRedaction,
+  ReceiptRegisterPanel,
+  uploadPrivateReceiptToStorage
 } from '../components/PurchaseReceiptSection';
 import {
   createEmptyPurchaseFields,
@@ -1656,6 +1658,12 @@ export default function Home() {
   // Kvittering
   const [viewingReceiptUrl, setViewingReceiptUrl] = useState(null);
   const receiptFileInputRef = useRef(null);
+  const [showReceiptRegister, setShowReceiptRegister] = useState(false);
+  const [pendingReceipt, setPendingReceipt] = useState(null);
+  const [receiptRetryState, setReceiptRetryState] = useState(null);
+  const [savingNewSki, setSavingNewSki] = useState(false);
+  const [receiptUploadStatus, setReceiptUploadStatus] = useState("");
+  const [purchaseDetailsOpen, setPurchaseDetailsOpen] = useState(false);
 
   // Medlemmer
   const [members, setMembers] = useState([]);
@@ -2104,6 +2112,12 @@ export default function Home() {
     setNewSkiData(createEmptyNewSkiData());
     setRegisterError("");
     setSavedSkiConfirmation(null);
+    setShowReceiptRegister(false);
+    setPendingReceipt(prev => { if (prev?.objectUrl) URL.revokeObjectURL(prev.objectUrl); return null; });
+    setReceiptRetryState(prev => { if (prev?.pendingReceipt?.objectUrl) URL.revokeObjectURL(prev.pendingReceipt.objectUrl); return null; });
+    setReceiptUploadStatus("");
+    setSavingNewSki(false);
+    setPurchaseDetailsOpen(false);
     setTodaySnowType("");
     setTodayTrack("");
     setFilter("Alle");
@@ -2797,23 +2811,224 @@ export default function Home() {
     setUser(null);
   };
 
-  const handleAddSki = (skiToSave, options = {}) => {
-    const updated = [skiToSave, ...skis];
-    persistSkis(updated);
-    setSelectedSkiId(skiToSave.id);
-    if (options.stayOnRegister) {
-      setNewSkiData(createEmptyNewSkiData(skiToSave.discipline || "langrenn"));
-      setRegisterError("");
-      setSavedSkiConfirmation({
-        id: skiToSave.id,
-        skiNumber: skiToSave.skiNumber,
-        brand: skiToSave.brand,
-        model: skiToSave.model,
-        discipline: getSkiDiscipline(skiToSave)
+  const setPendingReceiptSafe = (next) => {
+    setPendingReceipt(prev => {
+      if (prev?.objectUrl && prev.objectUrl !== next?.objectUrl) {
+        URL.revokeObjectURL(prev.objectUrl);
+      }
+      return next;
+    });
+  };
+
+  const clearPendingReceiptAndPanel = () => {
+    setShowReceiptRegister(false);
+    setPendingReceiptSafe(null);
+  };
+
+  const clearReceiptRetryState = () => {
+    setReceiptRetryState(prev => {
+      if (prev?.pendingReceipt?.objectUrl) {
+        URL.revokeObjectURL(prev.pendingReceipt.objectUrl);
+      }
+      return null;
+    });
+    setReceiptUploadStatus("");
+  };
+
+  const persistSingleSkiToCloud = async (skiToSave) => {
+    const scope = activeScopeRef.current;
+    if (!supabase || !isRealCloudUser(user) || !scope || scope === "demo") {
+      return { ok: false, error: "Ingen aktiv skykonto." };
+    }
+    try {
+      setSyncStatus("syncing");
+      const session = await getActiveCloudSession(supabase);
+      if (!session) throw new Error("Ingen aktiv sesjon.");
+      const userId = session.user.id;
+
+      if (!isUuid(skiToSave.id) || !isUuid(skiToSave.memberId)) {
+        throw new Error("Ugyldig skipar- eller løper-ID.");
+      }
+
+      // Sikre at referert løperrad finnes i sky før ski settes inn
+      if (!cloudMetaRef.current.athletes?.[skiToSave.memberId]) {
+        const refMember = membersRef.current.find(m => m.id === skiToSave.memberId);
+        if (refMember) {
+          const athRow = toAthleteRow(refMember, userId, refMember.id);
+          const athRes = await syncSaveRow(supabase, "athletes", athRow, null);
+          if (athRes.status === "ok") {
+            saveCloudMeta(scope, {
+              ...cloudMetaRef.current,
+              athletes: { ...cloudMetaRef.current.athletes, [athRes.row.id]: { updated_at: athRes.row.updated_at, deleted: Boolean(athRes.row.deleted) } }
+            });
+          } else if (athRes.status === "conflict" && athRes.remoteRow) {
+            saveCloudMeta(scope, {
+              ...cloudMetaRef.current,
+              athletes: { ...cloudMetaRef.current.athletes, [athRes.remoteRow.id]: { updated_at: athRes.remoteRow.updated_at, deleted: Boolean(athRes.remoteRow.deleted) } }
+            });
+          }
+        }
+      }
+
+      const expectedUpdatedAt = cloudMetaRef.current.skis?.[skiToSave.id]?.updated_at || null;
+      const row = toSkiRow(skiToSave, userId, skiToSave.memberId, skiToSave.id);
+      const res = await syncSaveRow(supabase, "skis", row, expectedUpdatedAt);
+      if (res.status === "ok") {
+        saveCloudMeta(scope, {
+          ...cloudMetaRef.current,
+          skis: { ...cloudMetaRef.current.skis, [res.row.id]: { updated_at: res.row.updated_at, deleted: Boolean(res.row.deleted) } }
+        });
+        setSyncLastAt(new Date().toISOString());
+        setSyncStatus(prev => prev === "conflict" ? "conflict" : "synced");
+        setSyncMessage("Skipark synkronisert");
+        return { ok: true, row: res.row, userId };
+      }
+      if (res.status === "conflict") {
+        recordConflict({ table: "skis", id: row.id, label: `${skiToSave.skiNumber || ''} ${skiToSave.brand} ${skiToSave.model}`.trim(), expectedUpdatedAt, localRow: row, remoteRow: res.remoteRow, error: res.error });
+        return { ok: false, error: res.error || "Konflikt ved synkronisering av skipar." };
+      }
+      setSyncStatus("error");
+      setSyncMessage("Skisynk feilet: " + res.error);
+      return { ok: false, error: res.error || "Skisynk feilet." };
+    } catch (err) {
+      const msg = err?.message || "ukjent feil";
+      setSyncStatus("error");
+      setSyncMessage("Skisynk feilet: " + msg);
+      return { ok: false, error: msg };
+    }
+  };
+
+  const attachReceiptToSavedSki = async (skiObj, receiptDraft, cloudSkiSaved) => {
+    const activeCloud = Boolean(supabase && isRealCloudUser(user) && activeScopeRef.current && activeScopeRef.current !== "demo");
+    if (!activeCloud) {
+      setReceiptRetryState({ ski: skiObj, pendingReceipt: receiptDraft, cloudSkiSaved: false, error: "Logg inn for å laste opp kvitteringen privat.", busy: false });
+      setReceiptUploadStatus("error");
+      return false;
+    }
+
+    let targetSkiId = skiObj.id;
+    let userId = user.id;
+    let skiSavedNow = Boolean(cloudSkiSaved);
+
+    if (!skiSavedNow) {
+      const cloudRes = await persistSingleSkiToCloud(skiObj);
+      if (!cloudRes.ok) {
+        setReceiptRetryState({
+          ski: skiObj,
+          pendingReceipt: receiptDraft,
+          cloudSkiSaved: false,
+          error: `Skiparet ble lagret lokalt, men skylagringen feilet (${cloudRes.error}). Kvitteringen ble ikke lastet opp ennå.`,
+          busy: false
+        });
+        setReceiptUploadStatus("error");
+        return false;
+      }
+      targetSkiId = cloudRes.row.id;
+      userId = cloudRes.userId;
+      skiSavedNow = true;
+    }
+
+    try {
+      const newMeta = await uploadPrivateReceiptToStorage({
+        supabase,
+        user: { id: userId },
+        skiId: targetSkiId,
+        file: receiptDraft.file,
+        detectedMime: receiptDraft.detectedMime,
+        sizeBytes: receiptDraft.sizeBytes
       });
-      setView("manual");
-    } else {
-      setView("detail");
+
+      const currentList = skisRef.current;
+      const updatedWithReceipt = currentList.map(s =>
+        s.id === targetSkiId
+          ? { ...s, receipt: newMeta, receiptUrl: null, updatedAt: new Date().toISOString() }
+          : s
+      );
+      persistSkis(updatedWithReceipt);
+
+      if (receiptDraft?.objectUrl) URL.revokeObjectURL(receiptDraft.objectUrl);
+      setReceiptRetryState(null);
+      setReceiptUploadStatus("attached");
+      return true;
+    } catch (err) {
+      setReceiptRetryState({
+        ski: { ...skiObj, id: targetSkiId },
+        pendingReceipt: receiptDraft,
+        cloudSkiSaved: skiSavedNow,
+        error: err?.message || "Kvitteringsopplasting feilet.",
+        busy: false
+      });
+      setReceiptUploadStatus("error");
+      return false;
+    }
+  };
+
+  const handleRetryPendingReceiptUpload = async () => {
+    if (!receiptRetryState || receiptRetryState.busy) return;
+    setReceiptRetryState(prev => prev ? { ...prev, busy: true, error: "" } : null);
+    setReceiptUploadStatus("uploading");
+    await attachReceiptToSavedSki(receiptRetryState.ski, receiptRetryState.pendingReceipt, receiptRetryState.cloudSkiSaved);
+  };
+
+  const handleAddSki = async (skiToSave, options = {}) => {
+    if (savingNewSki) return;
+    const attachedReceipt = pendingReceipt;
+    const shouldAttachCloudReceipt = Boolean(attachedReceipt && supabase && isRealCloudUser(user) && activeScopeRef.current && activeScopeRef.current !== "demo");
+
+    if (!shouldAttachCloudReceipt) {
+      const updated = [skiToSave, ...skisRef.current];
+      persistSkis(updated);
+      clearPendingReceiptAndPanel();
+      clearReceiptRetryState();
+      setPurchaseDetailsOpen(false);
+      setSelectedSkiId(skiToSave.id);
+      if (options.stayOnRegister) {
+        setNewSkiData(createEmptyNewSkiData(skiToSave.discipline || "langrenn"));
+        setRegisterError("");
+        setSavedSkiConfirmation({
+          id: skiToSave.id,
+          skiNumber: skiToSave.skiNumber,
+          brand: skiToSave.brand,
+          model: skiToSave.model,
+          discipline: getSkiDiscipline(skiToSave)
+        });
+        setView("manual");
+      } else {
+        setView("detail");
+      }
+      return;
+    }
+
+    setSavingNewSki(true);
+    setReceiptUploadStatus("uploading");
+    setShowReceiptRegister(false);
+    // Overfør eierskap av objectUrl ut av pendingReceipt før asynkron opplasting
+    setPendingReceipt(null);
+
+    // Lagre skiparet lokalt én gang (sky-skriving gjøres eksplisitt med await før kvitteringsopplasting)
+    const nextLocal = [skiToSave, ...skisRef.current.filter(s => s.id !== skiToSave.id)];
+    skisRef.current = nextLocal;
+    setSkis(nextLocal);
+    const scope = activeScopeRef.current;
+    if (scope) localStorage.setItem(getScopedKey(scope, "skis"), JSON.stringify(nextLocal));
+
+    setSelectedSkiId(skiToSave.id);
+    setNewSkiData(createEmptyNewSkiData(skiToSave.discipline || "langrenn"));
+    setPurchaseDetailsOpen(false);
+    setRegisterError("");
+    setSavedSkiConfirmation({
+      id: skiToSave.id,
+      skiNumber: skiToSave.skiNumber,
+      brand: skiToSave.brand,
+      model: skiToSave.model,
+      discipline: getSkiDiscipline(skiToSave)
+    });
+    setView("manual");
+
+    try {
+      await attachReceiptToSavedSki(skiToSave, attachedReceipt, false);
+    } finally {
+      setSavingNewSki(false);
     }
   };
 
@@ -4004,7 +4219,7 @@ export default function Home() {
                 <button
                   type="button"
                   onClick={() => refreshFromCloud({ checkMigration: false })}
-                  style={{ minHeight: '36px', background: '#ffffff', color: '#0f172a', border: '1px solid #cbd5e1', borderRadius: '8px', padding: '4px 10px', fontSize: '12px', fontWeight: '700', cursor: 'pointer' }}
+                  style={{ minHeight: '44px', background: '#ffffff', color: '#0f172a', border: '1px solid #cbd5e1', borderRadius: '8px', padding: '4px 10px', fontSize: '12px', fontWeight: '700', cursor: 'pointer' }}
                 >
                   Oppdater
                 </button>
@@ -7081,7 +7296,12 @@ export default function Home() {
               <h2 style={{ fontSize: '19px', margin: 0, fontWeight: '800', color: '#0c2941' }}>Registrer skipar</h2>
               <button
                 type="button"
-                onClick={() => setView("park")}
+                onClick={() => {
+                  clearPendingReceiptAndPanel();
+                  setPurchaseDetailsOpen(false);
+                  setSavedSkiConfirmation(null);
+                  setView("park");
+                }}
                 style={{ minHeight: '44px', background: '#f1f5f9', border: '1px solid #cbd5e1', color: '#334155', borderRadius: '10px', padding: '8px 12px', fontSize: '13px', fontWeight: '700', cursor: 'pointer' }}
               >
                 Avbryt
@@ -7089,7 +7309,7 @@ export default function Home() {
             </div>
 
             {/* DISIPLINVELGER: LANGRENN (STANDARD), ALPINT, TOPPTUR */}
-            <div role="radiogroup" aria-label="Velg skidisiplin" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '4px', background: '#f1f5f9', padding: '4px', borderRadius: '12px', marginBottom: '14px' }}>
+            <div role="radiogroup" aria-label="Velg skidisiplin" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '4px', background: '#f1f5f9', padding: '4px', borderRadius: '12px', marginBottom: '10px' }}>
               {DISCIPLINES.map((d) => {
                 const active = regDisc === d.id;
                 return (
@@ -7105,7 +7325,11 @@ export default function Home() {
                         ...createEmptyNewSkiData(d.id),
                         brand: prev.brand || "",
                         model: prev.model || "",
-                        skiNumber: prev.skiNumber || ""
+                        skiNumber: prev.skiNumber || "",
+                        purchaseDate: prev.purchaseDate || "",
+                        purchaseStore: prev.purchaseStore || "",
+                        purchasePrice: prev.purchasePrice ?? "",
+                        season: prev.season || ""
                       }));
                       if (d.id !== "langrenn") {
                         setRegisterMode("manual");
@@ -7131,13 +7355,144 @@ export default function Home() {
               })}
             </div>
 
-            {/* BEKREFTELSE ETTER LAGRING */}
+            {/* TYDELIG FØRSTE-SKJERMS INNGANG: SKANN KVITTERING (ALLE DISIPLINER) */}
+            {!showReceiptRegister && (
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '12px' }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSavedSkiConfirmation(null);
+                    setRegisterError("");
+                    setShowReceiptRegister(true);
+                  }}
+                  style={{
+                    minHeight: '46px',
+                    flex: '1 1 200px',
+                    background: '#f0fdfa',
+                    color: '#0c2941',
+                    border: '1.5px solid #0d9488',
+                    borderRadius: '12px',
+                    padding: '10px 14px',
+                    fontSize: '14px',
+                    fontWeight: '700',
+                    cursor: 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: '8px'
+                  }}
+                >
+                  <FileText size={17} color="#0d9488" />
+                  <span>{pendingReceipt ? 'Kvittering valgt – åpne' : 'Skann kvittering'}</span>
+                </button>
+                {!isRegXC && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRegisterMode("manual");
+                      setTimeout(() => registerBrandInputRef.current?.focus(), 0);
+                    }}
+                    style={{ minHeight: '46px', background: '#ffffff', color: '#334155', border: '1px solid #cbd5e1', borderRadius: '12px', padding: '10px 14px', fontSize: '13px', fontWeight: '700', cursor: 'pointer' }}
+                  >
+                    Manuelt
+                  </button>
+                )}
+              </div>
+            )}
+
+            {showReceiptRegister && (
+              <ReceiptRegisterPanel
+                isCloudMode={isCloudMode}
+                supabase={supabase}
+                user={user}
+                currentDiscipline={regDisc}
+                pendingReceipt={pendingReceipt}
+                onPendingReceiptChange={setPendingReceiptSafe}
+                onApplyFields={(chosen) => {
+                  const targetDisc = chosen.discipline || regDisc;
+                  const hasPurchasePatch = Boolean(
+                    chosen.purchaseDate || chosen.purchaseStore || chosen.purchasePrice || chosen.season
+                  );
+                  setNewSkiData((prev) => {
+                    const base = targetDisc !== regDisc
+                      ? { ...createEmptyNewSkiData(targetDisc), skiNumber: prev.skiNumber || "" }
+                      : { ...prev };
+                    if (chosen.brand !== undefined && chosen.brand !== "") base.brand = chosen.brand;
+                    if (chosen.model !== undefined && chosen.model !== "") base.model = chosen.model;
+                    if (chosen.discipline) base.discipline = chosen.discipline;
+                    if (targetDisc === "langrenn" && chosen.type) base.type = chosen.type;
+                    if (chosen.lengthCm !== undefined && chosen.lengthCm !== "") base.lengthCm = chosen.lengthCm;
+                    if (chosen.purchaseDate !== undefined && chosen.purchaseDate !== "") base.purchaseDate = chosen.purchaseDate;
+                    if (chosen.purchaseStore !== undefined && chosen.purchaseStore !== "") base.purchaseStore = chosen.purchaseStore;
+                    if (chosen.purchasePrice !== undefined && chosen.purchasePrice !== "") base.purchasePrice = chosen.purchasePrice;
+                    if (chosen.season !== undefined && chosen.season !== "") base.season = chosen.season;
+                    return base;
+                  });
+                  if (hasPurchasePatch) setPurchaseDetailsOpen(true);
+                  setRegisterMode("manual");
+                  setShowReceiptRegister(false);
+                  setRegisterError("");
+                  setTimeout(() => registerBrandInputRef.current?.focus(), 0);
+                }}
+                onCancel={() => {
+                  clearPendingReceiptAndPanel();
+                  setRegisterMode("manual");
+                }}
+              />
+            )}
+
+            {/* BEKREFTELSE ETTER LAGRING + STATUS FOR KVITTERINGSOPPLASTING */}
             {savedSkiConfirmation && (
-              <div style={{ background: '#f0fdfa', border: '1px solid #5eead4', borderRadius: '14px', padding: '14px', marginBottom: '14px' }}>
+              <div style={{ background: receiptUploadStatus === "error" ? '#fffbeb' : '#f0fdfa', border: `1px solid ${receiptUploadStatus === "error" ? '#fcd34d' : '#5eead4'}`, borderRadius: '14px', padding: '14px', marginBottom: '14px' }}>
                 <div style={{ fontWeight: '800', color: '#0c2941', fontSize: '14px', marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '6px' }}>
                   <Check size={16} color="#0d9488" />
                   <span>Lagret: {savedSkiConfirmation.skiNumber} {savedSkiConfirmation.brand} {savedSkiConfirmation.model}</span>
                 </div>
+
+                {receiptUploadStatus === "uploading" && (
+                  <div style={{ fontSize: '12px', color: '#0f766e', fontWeight: '700', marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <RefreshCw size={14} />
+                    <span>Lagrer kvittering privat på det nye skiparet...</span>
+                  </div>
+                )}
+
+                {receiptUploadStatus === "attached" && (
+                  <div style={{ fontSize: '12px', color: '#0f766e', fontWeight: '700', marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <Lock size={14} />
+                    <span>Originalkvittering er knyttet privat til skiparet.</span>
+                  </div>
+                )}
+
+                {receiptUploadStatus === "error" && receiptRetryState && (
+                  <div style={{ background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '10px', padding: '10px 12px', marginBottom: '10px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    <div style={{ fontSize: '12px', color: '#991b1b', fontWeight: '700', display: 'flex', alignItems: 'flex-start', gap: '6px', lineHeight: 1.4 }}>
+                      <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: '1px' }} />
+                      <span>
+                        Skiparet er lagret uten duplikat, men kvitteringen ble ikke festet: {receiptRetryState.error}
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        disabled={receiptRetryState.busy}
+                        onClick={handleRetryPendingReceiptUpload}
+                        style={{ minHeight: '44px', background: '#0c2941', color: '#ffffff', border: 'none', padding: '8px 12px', borderRadius: '9px', fontSize: '12px', fontWeight: '700', cursor: receiptRetryState.busy ? 'wait' : 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                      >
+                        <RefreshCw size={14} color="#2dd4bf" />
+                        <span>{receiptRetryState.busy ? 'Prøver på nytt...' : 'Prøv å laste opp kvittering på nytt'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={receiptRetryState.busy}
+                        onClick={clearReceiptRetryState}
+                        style={{ minHeight: '44px', background: '#ffffff', color: '#475569', border: '1px solid #cbd5e1', padding: '8px 12px', borderRadius: '9px', fontSize: '12px', fontWeight: '700', cursor: 'pointer' }}
+                      >
+                        Fjern vedlegg
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 <div style={{ fontSize: '12px', color: '#475569', marginBottom: '10px' }}>
                   Skjemaet er nullstilt og klart til neste par.
                 </div>
@@ -7146,6 +7501,7 @@ export default function Home() {
                     type="button"
                     onClick={() => {
                       setSavedSkiConfirmation(null);
+                      setReceiptUploadStatus("");
                       setRegisterError("");
                       setRegisterMode(isRegXC ? "search" : "manual");
                     }}
@@ -7159,6 +7515,7 @@ export default function Home() {
                     onClick={() => {
                       setSelectedSkiId(savedSkiConfirmation.id);
                       setSavedSkiConfirmation(null);
+                      setReceiptUploadStatus("");
                       setView("detail");
                     }}
                     style={{ minHeight: '44px', background: '#ffffff', color: '#0c2941', border: '1px solid #cbd5e1', padding: '9px 14px', borderRadius: '10px', fontWeight: '700', fontSize: '13px', cursor: 'pointer' }}
@@ -7167,7 +7524,7 @@ export default function Home() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => { setSavedSkiConfirmation(null); setView("park"); }}
+                    onClick={() => { setSavedSkiConfirmation(null); setReceiptUploadStatus(""); setView("park"); }}
                     style={{ minHeight: '44px', background: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', padding: '9px 14px', borderRadius: '10px', fontWeight: '700', fontSize: '13px', cursor: 'pointer' }}
                   >
                     Mine ski
@@ -7329,6 +7686,33 @@ export default function Home() {
                 </div>
               )}
 
+              {pendingReceipt && (
+                <div style={{ background: '#f0fdfa', border: '1px solid #5eead4', borderRadius: '10px', padding: '10px 12px', fontSize: '12px', color: '#0c2941', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '7px', fontWeight: '700', minWidth: 0 }}>
+                    <Lock size={14} color="#0d9488" style={{ flexShrink: 0 }} />
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      Kvittering klar ({pendingReceipt.fileName}) – lastes opp privat ved lagring
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', gap: '6px' }}>
+                    <button
+                      type="button"
+                      onClick={() => setShowReceiptRegister(true)}
+                      style={{ minHeight: '44px', background: '#ffffff', color: '#0c2941', border: '1px solid #cbd5e1', borderRadius: '8px', padding: '4px 10px', fontSize: '12px', fontWeight: '700', cursor: 'pointer' }}
+                    >
+                      Åpne
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPendingReceiptSafe(null)}
+                      style={{ minHeight: '44px', background: '#ffffff', color: '#475569', border: '1px solid #cbd5e1', borderRadius: '8px', padding: '4px 10px', fontSize: '12px', fontWeight: '700', cursor: 'pointer' }}
+                    >
+                      Fjern
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '10px' }}>
                 <div>
                   <label style={{ fontSize: '12px', fontWeight: '700', color: '#0c2941', display: 'block', marginBottom: '4px' }}>Merke *</label>
@@ -7466,7 +7850,7 @@ export default function Home() {
               <PurchaseHistoryFields
                 data={newSkiData}
                 onChange={(next) => { setNewSkiData(next); if (registerError) setRegisterError(""); }}
-                defaultOpen={false}
+                defaultOpen={purchaseDetailsOpen}
               />
 
               <div>
@@ -7483,9 +7867,13 @@ export default function Home() {
                 />
               </div>
 
-              <button type="submit" style={{ minHeight: '48px', background: '#0c2941', color: '#ffffff', border: 'none', padding: '12px', borderRadius: '12px', fontWeight: '700', cursor: 'pointer', fontSize: '15px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}>
+              <button
+                type="submit"
+                disabled={savingNewSki}
+                style={{ minHeight: '48px', background: '#0c2941', color: '#ffffff', border: 'none', padding: '12px', borderRadius: '12px', fontWeight: '700', cursor: savingNewSki ? 'wait' : 'pointer', fontSize: '15px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', opacity: savingNewSki ? 0.75 : 1 }}
+              >
                 <Check size={17} color="#2dd4bf" />
-                <span>Lagre {getDisciplineLabel(regDisc).toLowerCase()}-ski</span>
+                <span>{savingNewSki ? 'Lagrer skipar...' : `Lagre ${getDisciplineLabel(regDisc).toLowerCase()}-ski`}</span>
               </button>
             </form>
             )}

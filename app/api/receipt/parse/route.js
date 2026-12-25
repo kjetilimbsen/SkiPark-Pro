@@ -5,7 +5,8 @@ import {
   MAX_RECEIPT_BYTES,
   ALLOWED_RECEIPT_MIME_TYPES,
   detectReceiptMimeFromBytes,
-  normalizeBoundingBox
+  normalizeBoundingBox,
+  sanitizeParsedReceiptItems
 } from "../../../../lib/purchaseHistory";
 
 export const maxDuration = 45;
@@ -50,6 +51,23 @@ const RECEIPT_PARSE_SCHEMA = {
         },
         required: ["ymin", "xmin", "ymax", "xmax", "label"]
       }
+    },
+    items: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          label: { type: "string" },
+          brand: { type: ["string", "null"] },
+          model: { type: ["string", "null"] },
+          lengthCm: { type: ["number", "null"] },
+          discipline: { type: ["string", "null"] },
+          style: { type: ["string", "null"] },
+          purchasePrice: { type: ["number", "null"] },
+          season: { type: ["string", "null"] }
+        },
+        required: ["label", "brand", "model", "lengthCm", "discipline", "style", "purchasePrice", "season"]
+      }
     }
   },
   required: [
@@ -60,7 +78,8 @@ const RECEIPT_PARSE_SCHEMA = {
     "confidence",
     "uncertain",
     "sensitiveBoxes",
-    "priceBoxes"
+    "priceBoxes",
+    "items"
   ]
 };
 
@@ -70,8 +89,17 @@ const SYSTEM_INSTRUCTION = [
   "Regler for felter:",
   "- purchaseDate: kjøpsdato i format ÅÅÅÅ-MM-DD dersom tydelig lesbar, ellers null.",
   "- purchaseStore: kort butikknavn/kjede dersom tydelig lesbar, ellers null.",
-  "- purchasePrice: numerisk beløp i NOK for skikjøpet (eller totalsum kun hvis kvitteringen gjelder kun dette skiparet). Ellers null.",
+  "- purchasePrice: numerisk beløp i NOK for totalsum kun hvis kvitteringen gjelder ett skipar, ellers null (bruk items[].purchasePrice per varelinje).",
   "- season: sett KUN verdi hvis sesong eller årsmodell er EKSPLISITT trykt på kvitteringen (f.eks. '2024/25', '24/25', '2023'). GJETT ALDRI sesong ut fra kjøpsdato! Hvis ikke eksplisitt trykt, returner null.",
+  "- items: list opp HVERT skipar på kvitteringen som eget objekt (ikke ta med staver, sko, klær, voks eller binding alene). For hvert skipar:",
+  "  - label: kort varetekst slik den står på kvitteringen.",
+  "  - brand: skimerke dersom dokumentert, ellers null.",
+  "  - model: skimodell dersom dokumentert, ellers null.",
+  "  - lengthCm: skilengde i cm dersom tydelig trykt (tall 50–250), ellers null.",
+  "  - discipline: 'langrenn', 'alpint' eller 'topptur' KUN hvis tydelig dokumentert av varetekst/modellnavn, ellers null.",
+  "  - style: for langrenn kun 'Klassisk', 'Skate' eller 'Felleski' hvis tydelig trykt, ellers null.",
+  "  - purchasePrice: linjepris i NOK for dette skiparet hvis synlig, ellers null.",
+  "  - season: KUN hvis sesong/årsmodell står eksplisitt trykt på varelinjen, ellers null. GJETT ALDRI.",
   "Regler for sladding (koordinater 0..1000 som ymin, xmin, ymax, xmax):",
   "- sensitiveBoxes: marker ALT av persondata (navn, adresse, telefon, e-post, signatur, kundenummer, medlemsnummer/bonus), betalingsdata (kortnummer/siste 4, Vipps/Klarna, autorisasjonskode, terminal-ID, bankreferanse), strekkoder, QR-koder, kvitterings-/ordre-/fakturanummer, ekspeditørnavn, samt ALLE ANDRE varelinjer som ikke er selve skiparet.",
   "- priceBoxes: marker alle prisfelt, delsum, MVA og totalsum for valgfri skjuling av pris.",
@@ -281,6 +309,8 @@ export async function POST(req) {
       .filter(Boolean)
       .slice(0, 40);
 
+    const items = sanitizeParsedReceiptItems(parsed?.items);
+
     const isPdf = detectedMime === "application/pdf";
     // Ved PDF, lav sikkerhet eller eksplisitt usikkerhet skal klienten skjule alt som standard
     const uncertain = Boolean(parsed?.uncertain) || isPdf || confidence < 0.75;
@@ -293,6 +323,7 @@ export async function POST(req) {
         purchasePrice: rawPrice,
         season
       },
+      items,
       sensitiveBoxes,
       priceBoxes,
       confidence,
