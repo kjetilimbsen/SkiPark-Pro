@@ -28,6 +28,9 @@ import {
   SkiThumbnail,
   clearSkiPhotoUrlCache
 } from '../components/SkiPhotosSection';
+import SkiPhotoRegisterPanel, {
+  uploadPrivatePrimarySkiPhoto
+} from '../components/SkiPhotoRegisterPanel';
 import {
   normalizeNickname,
   validateNickname,
@@ -1681,6 +1684,10 @@ export default function Home() {
   const [receiptRetryState, setReceiptRetryState] = useState(null);
   const [savingNewSki, setSavingNewSki] = useState(false);
   const [receiptUploadStatus, setReceiptUploadStatus] = useState("");
+  const [showSkiPhotoRegister, setShowSkiPhotoRegister] = useState(false);
+  const [pendingSkiPhoto, setPendingSkiPhoto] = useState(null);
+  const [skiPhotoRetryState, setSkiPhotoRetryState] = useState(null);
+  const [skiPhotoUploadStatus, setSkiPhotoUploadStatus] = useState("");
   const [purchaseDetailsOpen, setPurchaseDetailsOpen] = useState(false);
   const [showFeedbackModal, setShowFeedbackModal] = useState(false);
   const [duplicateNotice, setDuplicateNotice] = useState("");
@@ -2136,6 +2143,10 @@ export default function Home() {
     setPendingReceipt(prev => { if (prev?.objectUrl) URL.revokeObjectURL(prev.objectUrl); return null; });
     setReceiptRetryState(prev => { if (prev?.pendingReceipt?.objectUrl) URL.revokeObjectURL(prev.pendingReceipt.objectUrl); return null; });
     setReceiptUploadStatus("");
+    setShowSkiPhotoRegister(false);
+    setPendingSkiPhoto(prev => { if (prev?.objectUrl) URL.revokeObjectURL(prev.objectUrl); return null; });
+    setSkiPhotoRetryState(prev => { if (prev?.pendingPhoto?.objectUrl) URL.revokeObjectURL(prev.pendingPhoto.objectUrl); return null; });
+    setSkiPhotoUploadStatus("");
     setSavingNewSki(false);
     setPurchaseDetailsOpen(false);
     setShowFeedbackModal(false);
@@ -2858,6 +2869,30 @@ export default function Home() {
     setReceiptUploadStatus("");
   };
 
+  const setPendingSkiPhotoSafe = (next) => {
+    setPendingSkiPhoto(prev => {
+      if (prev?.objectUrl && prev.objectUrl !== next?.objectUrl) {
+        URL.revokeObjectURL(prev.objectUrl);
+      }
+      return next;
+    });
+  };
+
+  const clearPendingSkiPhotoAndPanel = () => {
+    setShowSkiPhotoRegister(false);
+    setPendingSkiPhotoSafe(null);
+  };
+
+  const clearSkiPhotoRetryState = () => {
+    setSkiPhotoRetryState(prev => {
+      if (prev?.pendingPhoto?.objectUrl) {
+        URL.revokeObjectURL(prev.pendingPhoto.objectUrl);
+      }
+      return null;
+    });
+    setSkiPhotoUploadStatus("");
+  };
+
   const persistSingleSkiToCloud = async (skiToSave) => {
     const scope = activeScopeRef.current;
     if (!supabase || !isRealCloudUser(user) || !scope || scope === "demo") {
@@ -2993,16 +3028,98 @@ export default function Home() {
     await attachReceiptToSavedSki(receiptRetryState.ski, receiptRetryState.pendingReceipt, receiptRetryState.cloudSkiSaved);
   };
 
+  const attachPrimaryPhotoToSavedSki = async (skiObj, photoDraft, cloudSkiSaved, knownUserId = null) => {
+    const activeCloud = Boolean(supabase && isRealCloudUser(user) && activeScopeRef.current && activeScopeRef.current !== "demo");
+    if (!activeCloud) {
+      setSkiPhotoRetryState({ ski: skiObj, pendingPhoto: photoDraft, cloudSkiSaved: false, error: "Logg inn for å laste opp bildet privat.", busy: false });
+      setSkiPhotoUploadStatus("error");
+      return false;
+    }
+
+    let targetSkiId = skiObj.id;
+    let userId = knownUserId || user.id;
+    let skiSavedNow = Boolean(cloudSkiSaved);
+
+    if (!skiSavedNow) {
+      const cloudRes = await persistSingleSkiToCloud(skiObj);
+      if (!cloudRes.ok) {
+        setSkiPhotoRetryState({
+          ski: skiObj,
+          pendingPhoto: photoDraft,
+          cloudSkiSaved: false,
+          error: `Skiparet ble lagret lokalt, men skylagringen feilet (${cloudRes.error}). Bildet ble ikke lastet opp ennå.`,
+          busy: false
+        });
+        setSkiPhotoUploadStatus("error");
+        return false;
+      }
+      targetSkiId = cloudRes.row.id;
+      userId = cloudRes.userId;
+      skiSavedNow = true;
+    }
+
+    try {
+      const newPhoto = await uploadPrivatePrimarySkiPhoto({
+        supabase,
+        user: { id: userId },
+        skiId: targetSkiId,
+        pendingPhoto: photoDraft
+      });
+
+      const currentList = skisRef.current;
+      const updatedWithPhoto = currentList.map(s => {
+        if (s.id !== targetSkiId) return s;
+        const existingPhotos = Array.isArray(s.photos) ? s.photos.filter(p => p?.id !== newPhoto.id) : [];
+        const demoted = existingPhotos.map(p => ({ ...p, isPrimary: false }));
+        const nextPhotos = [{ ...newPhoto, isPrimary: true }, ...demoted].slice(0, 5);
+        return {
+          ...s,
+          photos: nextPhotos,
+          primaryPhotoId: newPhoto.id,
+          updatedAt: new Date().toISOString()
+        };
+      });
+      persistSkis(updatedWithPhoto);
+
+      if (photoDraft?.objectUrl) URL.revokeObjectURL(photoDraft.objectUrl);
+      setSkiPhotoRetryState(null);
+      setSkiPhotoUploadStatus("attached");
+      return true;
+    } catch (err) {
+      setSkiPhotoRetryState({
+        ski: { ...skiObj, id: targetSkiId },
+        pendingPhoto: photoDraft,
+        cloudSkiSaved: skiSavedNow,
+        error: err?.message || "Bildeopplasting feilet.",
+        busy: false
+      });
+      setSkiPhotoUploadStatus("error");
+      return false;
+    }
+  };
+
+  const handleRetryPendingSkiPhotoUpload = async () => {
+    if (!skiPhotoRetryState || skiPhotoRetryState.busy) return;
+    setSkiPhotoRetryState(prev => prev ? { ...prev, busy: true, error: "" } : null);
+    setSkiPhotoUploadStatus("uploading");
+    await attachPrimaryPhotoToSavedSki(skiPhotoRetryState.ski, skiPhotoRetryState.pendingPhoto, skiPhotoRetryState.cloudSkiSaved);
+  };
+
   const handleAddSki = async (skiToSave, options = {}) => {
     if (savingNewSki) return;
+    const isCloudReady = Boolean(supabase && isRealCloudUser(user) && activeScopeRef.current && activeScopeRef.current !== "demo");
     const attachedReceipt = pendingReceipt;
-    const shouldAttachCloudReceipt = Boolean(attachedReceipt && supabase && isRealCloudUser(user) && activeScopeRef.current && activeScopeRef.current !== "demo");
+    const attachedPhoto = pendingSkiPhoto?.useAsPrimary ? pendingSkiPhoto : null;
+    const shouldAttachCloudReceipt = Boolean(attachedReceipt && isCloudReady);
+    const shouldAttachCloudPhoto = Boolean(attachedPhoto && isCloudReady);
 
-    if (!shouldAttachCloudReceipt) {
+    if (!shouldAttachCloudReceipt && !shouldAttachCloudPhoto) {
       const updated = [skiToSave, ...skisRef.current];
       persistSkis(updated);
       clearPendingReceiptAndPanel();
       clearReceiptRetryState();
+      clearPendingSkiPhotoAndPanel();
+      clearSkiPhotoRetryState();
       setPurchaseDetailsOpen(false);
       setSelectedSkiId(skiToSave.id);
       if (options.stayOnRegister) {
@@ -3023,12 +3140,25 @@ export default function Home() {
     }
 
     setSavingNewSki(true);
-    setReceiptUploadStatus("uploading");
-    setShowReceiptRegister(false);
-    // Overfør eierskap av objectUrl ut av pendingReceipt før asynkron opplasting
-    setPendingReceipt(null);
+    if (shouldAttachCloudReceipt) {
+      setReceiptUploadStatus("uploading");
+      setShowReceiptRegister(false);
+      setPendingReceipt(null);
+    } else {
+      clearPendingReceiptAndPanel();
+      clearReceiptRetryState();
+    }
 
-    // Lagre skiparet lokalt én gang (sky-skriving gjøres eksplisitt med await før kvitteringsopplasting)
+    if (shouldAttachCloudPhoto) {
+      setSkiPhotoUploadStatus("uploading");
+      setShowSkiPhotoRegister(false);
+      setPendingSkiPhoto(null);
+    } else {
+      clearPendingSkiPhotoAndPanel();
+      clearSkiPhotoRetryState();
+    }
+
+    // Lagre skiparet lokalt én gang (sky-skriving gjøres én gang før evt. vedlegg lastes opp)
     const nextLocal = [skiToSave, ...skisRef.current.filter(s => s.id !== skiToSave.id)];
     skisRef.current = nextLocal;
     setSkis(nextLocal);
@@ -3049,7 +3179,38 @@ export default function Home() {
     setView("manual");
 
     try {
-      await attachReceiptToSavedSki(skiToSave, attachedReceipt, false);
+      const cloudRes = await persistSingleSkiToCloud(skiToSave);
+      if (!cloudRes.ok) {
+        if (shouldAttachCloudReceipt) {
+          setReceiptRetryState({
+            ski: skiToSave,
+            pendingReceipt: attachedReceipt,
+            cloudSkiSaved: false,
+            error: `Skiparet ble lagret lokalt, men skylagringen feilet (${cloudRes.error}). Kvitteringen ble ikke lastet opp ennå.`,
+            busy: false
+          });
+          setReceiptUploadStatus("error");
+        }
+        if (shouldAttachCloudPhoto) {
+          setSkiPhotoRetryState({
+            ski: skiToSave,
+            pendingPhoto: attachedPhoto,
+            cloudSkiSaved: false,
+            error: `Skiparet ble lagret lokalt, men skylagringen feilet (${cloudRes.error}). Bildet ble ikke lastet opp ennå.`,
+            busy: false
+          });
+          setSkiPhotoUploadStatus("error");
+        }
+        return;
+      }
+
+      const savedSki = { ...skiToSave, id: cloudRes.row.id };
+      if (shouldAttachCloudReceipt) {
+        await attachReceiptToSavedSki(savedSki, attachedReceipt, true);
+      }
+      if (shouldAttachCloudPhoto) {
+        await attachPrimaryPhotoToSavedSki(savedSki, attachedPhoto, true, cloudRes.userId);
+      }
     } finally {
       setSavingNewSki(false);
     }
@@ -7421,8 +7582,10 @@ export default function Home() {
                 type="button"
                 onClick={() => {
                   clearPendingReceiptAndPanel();
+                  clearPendingSkiPhotoAndPanel();
                   setPurchaseDetailsOpen(false);
                   setSavedSkiConfirmation(null);
+                  setDuplicateNotice("");
                   setView("park");
                 }}
                 style={{ minHeight: '44px', background: '#f1f5f9', border: '1px solid #cbd5e1', color: '#334155', borderRadius: '10px', padding: '8px 12px', fontSize: '13px', fontWeight: '700', cursor: 'pointer' }}
@@ -7478,31 +7641,61 @@ export default function Home() {
               })}
             </div>
 
-            {/* TYDELIG FØRSTE-SKJERMS INNGANG: SKANN KVITTERING (ALLE DISIPLINER) */}
-            {!showReceiptRegister && (
+            {/* TYDELIG FØRSTE-SKJERMS INNGANG: TA BILDE AV SKIENE (BETA) + SKANN KVITTERING (ALLE DISIPLINER) */}
+            {!showReceiptRegister && !showSkiPhotoRegister && (
               <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '12px' }}>
                 <button
                   type="button"
                   onClick={() => {
                     setSavedSkiConfirmation(null);
                     setRegisterError("");
-                    setShowReceiptRegister(true);
+                    setShowReceiptRegister(false);
+                    setShowSkiPhotoRegister(true);
                   }}
                   style={{
                     minHeight: '46px',
                     flex: '1 1 200px',
-                    background: '#f0fdfa',
+                    background: '#f0f9ff',
                     color: '#0c2941',
-                    border: '1.5px solid #0d9488',
+                    border: '1.5px solid #0284c7',
                     borderRadius: '12px',
-                    padding: '10px 14px',
+                    padding: '10px 12px',
                     fontSize: '14px',
                     fontWeight: '700',
                     cursor: 'pointer',
                     display: 'inline-flex',
                     alignItems: 'center',
                     justifyContent: 'center',
-                    gap: '8px'
+                    gap: '7px'
+                  }}
+                >
+                  <Camera size={17} color="#0284c7" />
+                  <span>{pendingSkiPhoto ? 'Skibilde valgt – åpne' : 'Ta bilde av skiene'}</span>
+                  <BetaBadge />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSavedSkiConfirmation(null);
+                    setRegisterError("");
+                    setShowSkiPhotoRegister(false);
+                    setShowReceiptRegister(true);
+                  }}
+                  style={{
+                    minHeight: '46px',
+                    flex: '1 1 180px',
+                    background: '#f0fdfa',
+                    color: '#0c2941',
+                    border: '1.5px solid #0d9488',
+                    borderRadius: '12px',
+                    padding: '10px 12px',
+                    fontSize: '14px',
+                    fontWeight: '700',
+                    cursor: 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: '7px'
                   }}
                 >
                   <FileText size={17} color="#0d9488" />
@@ -7521,6 +7714,54 @@ export default function Home() {
                   </button>
                 )}
               </div>
+            )}
+
+            {showSkiPhotoRegister && (
+              <SkiPhotoRegisterPanel
+                isCloudMode={isCloudMode}
+                supabase={supabase}
+                user={user}
+                currentDiscipline={regDisc}
+                pendingSkiPhoto={pendingSkiPhoto}
+                onPendingSkiPhotoChange={setPendingSkiPhotoSafe}
+                ensureSkisCatalogLoaded={ensureSkisCatalogLoaded}
+                onApplyFields={(chosen, meta) => {
+                  const targetDisc = chosen.discipline || regDisc;
+                  setNewSkiData((prev) => {
+                    const base = targetDisc !== regDisc
+                      ? { ...createEmptyNewSkiData(targetDisc), skiNumber: prev.skiNumber || "", nickname: prev.nickname || "" }
+                      : { ...prev };
+                    if (chosen.brand !== undefined && chosen.brand !== "") base.brand = chosen.brand;
+                    if (chosen.model !== undefined && chosen.model !== "") base.model = chosen.model;
+                    if (chosen.discipline) base.discipline = chosen.discipline;
+                    if (targetDisc === "langrenn" && chosen.type) base.type = chosen.type;
+                    if (targetDisc !== "langrenn" && chosen.alpineCategory) base.alpineCategory = chosen.alpineCategory;
+                    if (chosen.lengthCm !== undefined && chosen.lengthCm !== "") base.lengthCm = chosen.lengthCm;
+                    if (chosen.season !== undefined && chosen.season !== "") base.season = chosen.season;
+                    if (chosen.catalogId !== undefined) base.catalogId = chosen.catalogId;
+                    if (chosen.catalogSku !== undefined) base.catalogSku = chosen.catalogSku;
+                    if (chosen.catalogBarcode !== undefined) base.catalogBarcode = chosen.catalogBarcode;
+                    return base;
+                  });
+                  if (chosen.season) setPurchaseDetailsOpen(true);
+                  if (!meta?.keepPhoto) setPendingSkiPhotoSafe(null);
+                  setShowSkiPhotoRegister(false);
+                  setRegisterMode("manual");
+                  setRegisterError("");
+                  setTimeout(() => registerBrandInputRef.current?.focus(), 0);
+                }}
+                onUsePhotoOnly={(keepPhoto) => {
+                  if (!keepPhoto) setPendingSkiPhotoSafe(null);
+                  setShowSkiPhotoRegister(false);
+                  setRegisterMode("manual");
+                  setRegisterError("");
+                  setTimeout(() => registerBrandInputRef.current?.focus(), 0);
+                }}
+                onCancel={() => {
+                  clearPendingSkiPhotoAndPanel();
+                  setRegisterMode(isRegXC ? "search" : "manual");
+                }}
+              />
             )}
 
             {showReceiptRegister && (
@@ -7564,9 +7805,9 @@ export default function Home() {
               />
             )}
 
-            {/* BEKREFTELSE ETTER LAGRING + STATUS FOR KVITTERINGSOPPLASTING */}
+            {/* BEKREFTELSE ETTER LAGRING + STATUS FOR KVITTERING OG HOVEDBILDE */}
             {savedSkiConfirmation && (
-              <div style={{ background: receiptUploadStatus === "error" ? '#fffbeb' : '#f0fdfa', border: `1px solid ${receiptUploadStatus === "error" ? '#fcd34d' : '#5eead4'}`, borderRadius: '14px', padding: '14px', marginBottom: '14px' }}>
+              <div style={{ background: (receiptUploadStatus === "error" || skiPhotoUploadStatus === "error") ? '#fffbeb' : '#f0fdfa', border: `1px solid ${(receiptUploadStatus === "error" || skiPhotoUploadStatus === "error") ? '#fcd34d' : '#5eead4'}`, borderRadius: '14px', padding: '14px', marginBottom: '14px' }}>
                 <div style={{ fontWeight: '800', color: '#0c2941', fontSize: '14px', marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '6px' }}>
                   <Check size={16} color="#0d9488" />
                   <span>Lagret: {savedSkiConfirmation.skiNumber} {savedSkiConfirmation.brand} {savedSkiConfirmation.model}</span>
@@ -7616,6 +7857,50 @@ export default function Home() {
                   </div>
                 )}
 
+                {skiPhotoUploadStatus === "uploading" && (
+                  <div style={{ fontSize: '12px', color: '#0369a1', fontWeight: '700', marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <RefreshCw size={14} />
+                    <span>Lagrer privat hovedbilde på det nye skiparet...</span>
+                  </div>
+                )}
+
+                {skiPhotoUploadStatus === "attached" && (
+                  <div style={{ fontSize: '12px', color: '#0f766e', fontWeight: '700', marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <Lock size={14} />
+                    <span>Bildet er lagret som privat hovedbilde (uten EXIF).</span>
+                  </div>
+                )}
+
+                {skiPhotoUploadStatus === "error" && skiPhotoRetryState && (
+                  <div style={{ background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '10px', padding: '10px 12px', marginBottom: '10px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    <div style={{ fontSize: '12px', color: '#991b1b', fontWeight: '700', display: 'flex', alignItems: 'flex-start', gap: '6px', lineHeight: 1.4 }}>
+                      <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: '1px' }} />
+                      <span>
+                        Skiparet er lagret uten duplikat, men hovedbildet ble ikke festet: {skiPhotoRetryState.error}
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        disabled={skiPhotoRetryState.busy}
+                        onClick={handleRetryPendingSkiPhotoUpload}
+                        style={{ minHeight: '44px', background: '#0c2941', color: '#ffffff', border: 'none', padding: '8px 12px', borderRadius: '9px', fontSize: '12px', fontWeight: '700', cursor: skiPhotoRetryState.busy ? 'wait' : 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                      >
+                        <RefreshCw size={14} color="#2dd4bf" />
+                        <span>{skiPhotoRetryState.busy ? 'Prøver på nytt...' : 'Prøv å laste opp bilde på nytt'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={skiPhotoRetryState.busy}
+                        onClick={clearSkiPhotoRetryState}
+                        style={{ minHeight: '44px', background: '#ffffff', color: '#475569', border: '1px solid #cbd5e1', padding: '8px 12px', borderRadius: '9px', fontSize: '12px', fontWeight: '700', cursor: 'pointer' }}
+                      >
+                        Fjern bilde
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 <div style={{ fontSize: '12px', color: '#475569', marginBottom: '10px' }}>
                   Skjemaet er nullstilt og klart til neste par.
                 </div>
@@ -7625,6 +7910,7 @@ export default function Home() {
                     onClick={() => {
                       setSavedSkiConfirmation(null);
                       setReceiptUploadStatus("");
+                      setSkiPhotoUploadStatus("");
                       setRegisterError("");
                       setRegisterMode(isRegXC ? "search" : "manual");
                     }}
@@ -7639,6 +7925,7 @@ export default function Home() {
                       setSelectedSkiId(savedSkiConfirmation.id);
                       setSavedSkiConfirmation(null);
                       setReceiptUploadStatus("");
+                      setSkiPhotoUploadStatus("");
                       setView("detail");
                     }}
                     style={{ minHeight: '44px', background: '#ffffff', color: '#0c2941', border: '1px solid #cbd5e1', padding: '9px 14px', borderRadius: '10px', fontWeight: '700', fontSize: '13px', cursor: 'pointer' }}
@@ -7647,7 +7934,7 @@ export default function Home() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => { setSavedSkiConfirmation(null); setReceiptUploadStatus(""); setView("park"); }}
+                    onClick={() => { setSavedSkiConfirmation(null); setReceiptUploadStatus(""); setSkiPhotoUploadStatus(""); setView("park"); }}
                     style={{ minHeight: '44px', background: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', padding: '9px 14px', borderRadius: '10px', fontWeight: '700', fontSize: '13px', cursor: 'pointer' }}
                   >
                     Mine ski
@@ -7837,6 +8124,33 @@ export default function Home() {
                 </div>
               )}
 
+              {pendingSkiPhoto && pendingSkiPhoto.useAsPrimary && (
+                <div style={{ background: '#f0f9ff', border: '1px solid #bae6fd', borderRadius: '10px', padding: '10px 12px', fontSize: '12px', color: '#0c2941', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '7px', fontWeight: '700', minWidth: 0 }}>
+                    <Lock size={14} color="#0284c7" style={{ flexShrink: 0 }} />
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      Hovedbilde klar ({pendingSkiPhoto.fileName}) – lagres privat uten EXIF ved lagring
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', gap: '6px' }}>
+                    <button
+                      type="button"
+                      onClick={() => { setShowReceiptRegister(false); setShowSkiPhotoRegister(true); }}
+                      style={{ minHeight: '44px', background: '#ffffff', color: '#0c2941', border: '1px solid #cbd5e1', borderRadius: '8px', padding: '4px 10px', fontSize: '12px', fontWeight: '700', cursor: 'pointer' }}
+                    >
+                      Åpne
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPendingSkiPhotoSafe(null)}
+                      style={{ minHeight: '44px', background: '#ffffff', color: '#475569', border: '1px solid #cbd5e1', borderRadius: '8px', padding: '4px 10px', fontSize: '12px', fontWeight: '700', cursor: 'pointer' }}
+                    >
+                      Fjern
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {pendingReceipt && (
                 <div style={{ background: '#f0fdfa', border: '1px solid #5eead4', borderRadius: '10px', padding: '10px 12px', fontSize: '12px', color: '#0c2941', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '7px', fontWeight: '700', minWidth: 0 }}>
@@ -7848,7 +8162,7 @@ export default function Home() {
                   <div style={{ display: 'flex', gap: '6px' }}>
                     <button
                       type="button"
-                      onClick={() => setShowReceiptRegister(true)}
+                      onClick={() => { setShowSkiPhotoRegister(false); setShowReceiptRegister(true); }}
                       style={{ minHeight: '44px', background: '#ffffff', color: '#0c2941', border: '1px solid #cbd5e1', borderRadius: '8px', padding: '4px 10px', fontSize: '12px', fontWeight: '700', cursor: 'pointer' }}
                     >
                       Åpne
