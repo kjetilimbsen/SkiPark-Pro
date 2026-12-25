@@ -56,8 +56,10 @@ const labelStyle = {
   color: '#0c2941'
 };
 
+const CLIENT_ANALYZE_TIMEOUT_MS = 55000;
+
 // Gjenbrukbart kall mot separat API-rute /api/ski-photo/analyze (kun etter aktivt brukervalg)
-export async function analyzeSkiPhotoWithGemini({ supabase, file }) {
+export async function analyzeSkiPhotoWithGemini({ supabase, file, signal: externalSignal }) {
   if (!supabase) {
     throw new Error('Logg inn med en konto for å bruke bildeanalyse.');
   }
@@ -80,15 +82,79 @@ export async function analyzeSkiPhotoWithGemini({ supabase, file }) {
   const fd = new FormData();
   fd.append('file', file);
 
-  const res = await fetch('/api/ski-photo/analyze', {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${accessToken}` },
-    body: fd
-  });
-  const payload = await res.json().catch(() => ({}));
-  if (!res.ok || !payload?.ok) {
-    throw new Error(payload?.error || 'Bildeanalyse feilet.');
+  const controller = new AbortController();
+  let timedOut = false;
+  const timeoutTimer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, CLIENT_ANALYZE_TIMEOUT_MS);
+
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      clearTimeout(timeoutTimer);
+      throw new Error('Bildeanalysen ble avbrutt. Bildet ligger fortsatt klart.');
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
   }
+
+  let res;
+  try {
+    res = await fetch('/api/ski-photo/analyze', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}` },
+      body: fd,
+      signal: controller.signal
+    });
+  } catch (err) {
+    if (timedOut || err?.name === 'AbortError') {
+      throw new Error('Bildeanalysen tok for lang tid (tidsavbrudd). Bildet ligger fortsatt klart – prøv på nytt, eller fyll inn manuelt.');
+    }
+    throw new Error('Nettverksfeil: klarte ikke å kontakte serveren. Sjekk tilkoblingen og prøv på nytt.');
+  } finally {
+    clearTimeout(timeoutTimer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+
+  const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+  const rawText = await res.text().catch(() => '');
+  let payload = null;
+  if (contentType.includes('application/json') || rawText.trim().startsWith('{')) {
+    try {
+      payload = rawText ? JSON.parse(rawText) : null;
+    } catch {
+      payload = null;
+    }
+  }
+
+  if (!payload || typeof payload !== 'object') {
+    if (res.status === 504 || res.status === 408) {
+      throw new Error('Bildeanalysen tok for lang tid (timeout). Bildet ligger fortsatt klart – prøv på nytt, eller fyll inn manuelt.');
+    }
+    if (res.status === 429) {
+      throw new Error('For mange forespørsler eller kvote nådd. Vent litt og prøv på nytt.');
+    }
+    throw new Error('Serveren returnerte et uleselig svar (ikke gyldig JSON). Bildet ligger fortsatt klart – prøv på nytt, eller fyll inn manuelt.');
+  }
+
+  if (!res.ok || !payload?.ok) {
+    if (res.status === 504 || res.status === 408 || payload?.code === 'timeout') {
+      throw new Error(payload?.error || 'Bildeanalysen tok for lang tid (timeout). Bildet ligger fortsatt klart – prøv på nytt.');
+    }
+    if (res.status === 429 || payload?.code === 'quota') {
+      throw new Error(payload?.error || 'Kvote- eller hastighetsgrense nådd. Vent litt og prøv på nytt.');
+    }
+    if (payload?.code === 'invalid_json') {
+      throw new Error(payload?.error || 'Uleselig svar fra bildeanalysen (ikke gyldig JSON). Prøv på nytt.');
+    }
+    if (payload?.code === 'network') {
+      throw new Error(payload?.error || 'Nettverksfeil mot bildeanalysen. Prøv på nytt.');
+    }
+    throw new Error(payload?.error || 'Bildeanalyse feilet. Bildet ligger fortsatt klart – prøv på nytt, eller fyll inn manuelt.');
+  }
+
   return sanitizeSkiPhotoAnalysis(payload.fields);
 }
 
@@ -179,6 +245,7 @@ export default function SkiPhotoRegisterPanel({
 
   const [preparing, setPreparing] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [errorMsg, setErrorMsg] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
   const [analysisDone, setAnalysisDone] = useState(false);
@@ -189,8 +256,32 @@ export default function SkiPhotoRegisterPanel({
   const [catalogList, setCatalogList] = useState([]);
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [selectedCatalogId, setSelectedCatalogId] = useState(null); // null = ingen match valgt
+  const analyzeAbortRef = useRef(null);
 
   const canUseCloud = Boolean(isCloudMode && supabase && user?.id);
+
+  // Tell sekunder under pågående bildeanalyse for tydelig framdrift
+  useEffect(() => {
+    if (!analyzing) {
+      setElapsedSec(0);
+      return;
+    }
+    const start = Date.now();
+    const timer = setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - start) / 1000));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [analyzing]);
+
+  // Avbryt eventuell aktiv forespørsel ved avmontering
+  useEffect(() => {
+    return () => {
+      if (analyzeAbortRef.current) {
+        analyzeAbortRef.current.abort();
+        analyzeAbortRef.current = null;
+      }
+    };
+  }, []);
 
   // Sync lokal checkbox med foreldretilstand når bruker åpner/lukker
   useEffect(() => {
@@ -303,19 +394,27 @@ export default function SkiPhotoRegisterPanel({
   };
 
   const handleAnalyze = async () => {
-    if (!pendingSkiPhoto?.file) return;
+    if (!pendingSkiPhoto?.file || analyzing) return;
     if (!canUseCloud) {
       setErrorMsg('Logg inn med en konto for å bruke Google Gemini-analyse. Du kan fortsatt fylle inn manuelt.');
       return;
     }
 
+    if (analyzeAbortRef.current) {
+      analyzeAbortRef.current.abort();
+    }
+    const abortCtrl = new AbortController();
+    analyzeAbortRef.current = abortCtrl;
+
     setErrorMsg('');
     setStatusMsg('');
+    setElapsedSec(0);
     setAnalyzing(true);
     try {
       const result = await analyzeSkiPhotoWithGemini({
         supabase,
-        file: pendingSkiPhoto.file
+        file: pendingSkiPhoto.file,
+        signal: abortCtrl.signal
       });
       const foundAny = hasAnySkiPhotoField(result);
       const nextDraft = {
@@ -337,8 +436,11 @@ export default function SkiPhotoRegisterPanel({
       });
       setAnalysisDone(true);
     } catch (err) {
-      setErrorMsg(err?.message || 'Kunne ikke analysere bildet. Prøv igjen eller fyll inn manuelt.');
+      setErrorMsg(err?.message || 'Kunne ikke analysere bildet. Bildet ligger fortsatt klart – prøv på nytt, eller fyll inn manuelt.');
     } finally {
+      if (analyzeAbortRef.current === abortCtrl) {
+        analyzeAbortRef.current = null;
+      }
       setAnalyzing(false);
     }
   };
@@ -608,7 +710,7 @@ export default function SkiPhotoRegisterPanel({
                   }}
                 >
                   {analyzing ? <RefreshCw size={15} color="#5eead4" /> : <Search size={15} color="#5eead4" />}
-                  <span>{analyzing ? 'Analyserer bilde...' : 'Analyser bilde'}</span>
+                  <span>{analyzing ? `Analyserer bilde... (${elapsedSec} s)` : 'Analyser bilde'}</span>
                 </button>
                 <button
                   type="button"
@@ -630,12 +732,19 @@ export default function SkiPhotoRegisterPanel({
                   {canUseCloud && useAsPrimary ? 'Fyll manuelt med bildet' : 'Fyll manuelt uten AI'}
                 </button>
               </div>
+              {analyzing && (
+                <div style={{ fontSize: '12px', color: '#0369a1', background: '#f0f9ff', border: '1px solid #bae6fd', borderRadius: '9px', padding: '8px 10px', lineHeight: 1.4 }}>
+                  {elapsedSec < 12
+                    ? 'Leser synlig tekst på skien/etiketten med Google Gemini Flash...'
+                    : 'Tar litt lengre tid enn vanlig – venter fortsatt på svar (maks ca. 45–55 s)...'}
+                </div>
+              )}
             </div>
           )}
         </div>
       )}
 
-      {statusMsg && !errorMsg && !analysisDone && (
+      {statusMsg && !errorMsg && !analysisDone && !analyzing && (
         <div style={{ fontSize: '12px', color: '#0f766e', fontWeight: '600' }}>
           {statusMsg}
         </div>
@@ -648,6 +757,17 @@ export default function SkiPhotoRegisterPanel({
             <span>{errorMsg}</span>
           </div>
           <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+            {canUseCloud && pendingSkiPhoto && (
+              <button
+                type="button"
+                disabled={analyzing}
+                onClick={handleAnalyze}
+                style={{ minHeight: '44px', background: '#0c2941', color: '#ffffff', border: 'none', borderRadius: '9px', padding: '6px 12px', fontSize: '12px', fontWeight: '700', cursor: analyzing ? 'wait' : 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+              >
+                <RefreshCw size={14} color="#5eead4" />
+                <span>Prøv på nytt</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={handleManualWithOptionalPhoto}
@@ -668,7 +788,9 @@ export default function SkiPhotoRegisterPanel({
               <span>
                 {!analysisMeta.foundAny
                   ? 'Fant ingen tydelig lesbar tekst på bildet. Fyll inn feltene manuelt, eller ta et nærmere bilde.'
-                  : 'Noen detaljer var usikre på bildet. Kontroller og rett feltene før du bruker dem i skjemaet.'}
+                  : !draft.model
+                    ? 'Fant delvis treff fra etiketten/skien uten tydelig modellnavn. Kontroller feltene og fyll inn resten manuelt.'
+                    : 'Noen detaljer var usikre på bildet. Kontroller og rett feltene før du bruker dem i skjemaet.'}
               </span>
             </div>
           )}
