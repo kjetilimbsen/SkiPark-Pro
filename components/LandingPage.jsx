@@ -18,8 +18,10 @@ import {
   Activity,
   ChevronRight,
   ShieldCheck,
-  MapPin
+  MapPin,
+  MessageSquare
 } from './Icons';
+import { BetaBadge, InviteSkierControl, FeedbackModal } from './BetaWidgets';
 
 // Kun demodata — ingen persondata, ingen eksterne bildekall
 const DEMO_PREVIEW_SKIS = [
@@ -255,6 +257,7 @@ function MobileAppPreview() {
 export default function LandingPage({
   Logo,
   pwa,
+  supabase,
   authMode,
   setAuthMode,
   email,
@@ -269,6 +272,7 @@ export default function LandingPage({
   onTryDemo
 }) {
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
   const emailInputRef = useRef(null);
   const lastTriggerRef = useRef(null);
 
@@ -321,8 +325,9 @@ export default function LandingPage({
           <a href="#topp" className="sp-brand-link" aria-label="SkiPark Pro, Powered by Club7sjøen">
             {Logo ? <Logo size={34} /> : <SkiIcon size={24} color="#0c2941" />}
             <span style={{ display: 'flex', flexDirection: 'column', lineHeight: 1.15 }}>
-              <span style={{ fontSize: '17px', fontWeight: '800', letterSpacing: '-0.025em', whiteSpace: 'nowrap' }}>
-                SkiPark <span style={{ color: '#0284c7' }}>Pro</span>
+              <span style={{ fontSize: '17px', fontWeight: '800', letterSpacing: '-0.025em', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                <span>SkiPark <span style={{ color: '#0284c7' }}>Pro</span></span>
+                <BetaBadge />
               </span>
               <span style={{ fontSize: '11px', fontWeight: '500', color: '#476075', whiteSpace: 'nowrap' }}>
                 Powered by <strong style={{ fontWeight: '700', color: '#27435c' }}>Club7sjøen</strong>
@@ -612,6 +617,30 @@ export default function LandingPage({
                   Prøv uten konto
                 </button>
               </div>
+              <div style={{ marginTop: '20px', display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: '10px', alignItems: 'center' }}>
+                <InviteSkierControl variant="compact" dark />
+                <button
+                  type="button"
+                  onClick={() => setFeedbackOpen(true)}
+                  style={{
+                    minHeight: '44px',
+                    background: 'rgba(255,255,255,0.08)',
+                    color: '#e0f2fe',
+                    border: '1px solid rgba(255,255,255,0.22)',
+                    borderRadius: '11px',
+                    padding: '9px 14px',
+                    fontSize: '13px',
+                    fontWeight: '700',
+                    cursor: 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '7px'
+                  }}
+                >
+                  <MessageSquare size={15} color="#7dd3fc" />
+                  <span>Gi tilbakemelding</span>
+                </button>
+              </div>
             </div>
           </div>
         </section>
@@ -620,17 +649,26 @@ export default function LandingPage({
       {/* BUNNTEKST */}
       <footer className="sp-footer">
         <div className="sp-container sp-footer-inner">
-          <div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             <strong style={{ color: '#0c2941', fontWeight: '800' }}>SkiPark Pro</strong>
+            <BetaBadge />
             {' · '}
             <span>Powered by <strong style={{ color: '#27435c', fontWeight: '700' }}>Club7sjøen</strong></span>
             {' · '}
             <span>Langrenn · Alpint · Topptur</span>
           </div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '18px' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '16px', alignItems: 'center' }}>
             <a href="#funksjoner" style={{ color: '#365066', textDecoration: 'none', fontWeight: '600' }}>Funksjoner</a>
             <a href="#kom-i-gang" style={{ color: '#365066', textDecoration: 'none', fontWeight: '600' }}>Slik virker det</a>
             <a href="#hjemskjerm" style={{ color: '#365066', textDecoration: 'none', fontWeight: '600' }}>Hjemskjerm</a>
+            <button
+              type="button"
+              onClick={() => setFeedbackOpen(true)}
+              style={{ background: 'none', border: 'none', padding: 0, color: '#0369a1', fontWeight: '700', cursor: 'pointer', fontSize: '13px', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+            >
+              <MessageSquare size={14} />
+              <span>Gi tilbakemelding</span>
+            </button>
             <button
               type="button"
               onClick={() => openAuthModal('signin')}
@@ -868,6 +906,15 @@ export default function LandingPage({
           </div>
         </div>
       )}
+
+      <FeedbackModal
+        open={feedbackOpen}
+        onClose={() => setFeedbackOpen(false)}
+        supabase={supabase}
+        user={null}
+        isCloudMode={false}
+        pagePath="/"
+      />
     </div>
   );
 }

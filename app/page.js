@@ -19,6 +19,22 @@ import {
   validatePurchaseFields
 } from '../lib/purchaseHistory';
 import {
+  BetaBadge,
+  InviteSkierControl,
+  FeedbackModal
+} from '../components/BetaWidgets';
+import {
+  SkiPhotoGallery,
+  SkiThumbnail,
+  clearSkiPhotoUrlCache
+} from '../components/SkiPhotosSection';
+import {
+  normalizeNickname,
+  validateNickname,
+  buildDuplicateSkiDraft,
+  sanitizePagePath
+} from '../lib/betaFeatures';
+import {
   usePWAState,
   PWASplash,
   PWAInstallTip,
@@ -100,6 +116,7 @@ import {
   Check,
   X,
   Lock,
+  MessageSquare,
   Unlock,
   KeyRound,
   AlertTriangle,
@@ -1134,6 +1151,7 @@ function createEmptyNewSkiData(discipline = "langrenn") {
   return {
     discipline: cleanDisc,
     skiNumber: "",
+    nickname: "",
     brand: "",
     model: "",
     type: cleanDisc === "langrenn" ? "Klassisk" : (cleanDisc === "topptur" ? "Topptur" : "Alpint"),
@@ -1533,7 +1551,7 @@ function MountainToday({ pairs, discipline, open, register, temp }) {
       const since=type=>{const last=logs.find(x=>x.type===type); return last ? [...days].filter(d=>d>last.date).length : 'Ukjent'};
       return <article key={s.id} style={card}>
         {pairs.length>1 && score>0 && score===ranked[0].score && <strong style={{fontSize:13,color:'#0f766e'}}>Forslag · {reason}</strong>}
-        <div><small>{discipline} · {s.skiNumber}</small><h3 style={{margin:'4px 0'}}>{s.brand} {s.model}</h3></div>
+        <div><small>{discipline} · {s.skiNumber}</small><h3 style={{margin:'4px 0'}}>{s.brand} {s.model}</h3>{s.nickname && <div style={{fontSize:12,fontWeight:700,color:'#0f766e'}}>«{s.nickname}»</div>}</div>
         <div style={{fontSize:14}}>Siste prepp · {prep ? prep.type+' '+prep.date : 'Ikke registrert'}</div>
         <div style={{display:'grid',gap:6,background:'#f1f5f9',padding:12,borderRadius:12,fontSize:13}}><b>{s.skiDays || 0} skidager</b>{['Gliding','Kantarbeid'].map(type=><div key={type}>Loggede dager siden {type.toLowerCase()} · {since(type)}</div>)}</div>
         <button type="button" disabled={days.has(date)} style={{...button,background:days.has(date)?'#e0f2f1':'#0c2941',color:days.has(date)?'#115e59':'white'}} onClick={()=>register(s.id,date)}>{days.has(date)?'Skidag registrert i dag':'Registrer dagens skidag'}</button>
@@ -1664,6 +1682,8 @@ export default function Home() {
   const [savingNewSki, setSavingNewSki] = useState(false);
   const [receiptUploadStatus, setReceiptUploadStatus] = useState("");
   const [purchaseDetailsOpen, setPurchaseDetailsOpen] = useState(false);
+  const [showFeedbackModal, setShowFeedbackModal] = useState(false);
+  const [duplicateNotice, setDuplicateNotice] = useState("");
 
   // Medlemmer
   const [members, setMembers] = useState([]);
@@ -2118,6 +2138,9 @@ export default function Home() {
     setReceiptUploadStatus("");
     setSavingNewSki(false);
     setPurchaseDetailsOpen(false);
+    setShowFeedbackModal(false);
+    setDuplicateNotice("");
+    clearSkiPhotoUrlCache();
     setTodaySnowType("");
     setTodayTrack("");
     setFilter("Alle");
@@ -3474,12 +3497,20 @@ export default function Home() {
       return;
     }
 
+    const nickError = validateNickname(editingSki.nickname);
+    if (nickError) {
+      setEditError(nickError);
+      return;
+    }
+
     const purchaseNorm = normalizePurchaseFields(editingSki);
     const cleanNumber = normalizeHashToken(editingSki.skiNumber);
     const cleanTag = isXC ? normalizeHashToken(editingSki.tag) : "";
+    const cleanNickname = normalizeNickname(editingSki.nickname);
     const cleanSki = isXC ? {
       ...editingSki,
       ...purchaseNorm,
+      nickname: cleanNickname,
       discipline: "langrenn",
       skiNumber: cleanNumber || getNextSkiNumber(skis.filter(s => s.id !== editingSki.id && s.memberId === targetMemberId)),
       tag: cleanTag,
@@ -3502,6 +3533,7 @@ export default function Home() {
     } : {
       ...editingSki,
       ...purchaseNorm,
+      nickname: cleanNickname,
       discipline,
       skiNumber: cleanNumber || getNextSkiNumber(skis.filter(s => s.id !== editingSki.id && s.memberId === targetMemberId)),
       tag: "",
@@ -3979,6 +4011,7 @@ export default function Home() {
       <LandingPage
         Logo={RacingSkiLogo}
         pwa={pwa}
+        supabase={supabase}
         authMode={authMode}
         setAuthMode={setAuthMode}
         email={email}
@@ -4029,6 +4062,7 @@ export default function Home() {
     return (
       (s.brand || "").toLowerCase().includes(q) ||
       (s.model || "").toLowerCase().includes(q) ||
+      (s.nickname || "").toLowerCase().includes(q) ||
       (s.tag || "").toLowerCase().includes(q) ||
       (s.skiNumber || "").toLowerCase().includes(q) ||
       (s.notes || "").toLowerCase().includes(q) ||
@@ -4155,8 +4189,9 @@ export default function Home() {
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 }}>
             <RacingSkiLogo size={36} />
             <div style={{ minWidth: 0 }}>
-              <h1 style={{ fontSize: '18px', fontWeight: '800', margin: 0, lineHeight: 1.15, whiteSpace: 'nowrap' }}>
-                SkiPark <span style={{ color: '#0284c7' }}>Pro</span>
+              <h1 style={{ fontSize: '18px', fontWeight: '800', margin: 0, lineHeight: 1.15, whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                <span>SkiPark <span style={{ color: '#0284c7' }}>Pro</span></span>
+                <BetaBadge />
               </h1>
               <SponsorCredit compact />
             </div>
@@ -5569,6 +5604,21 @@ export default function Home() {
                   </div>
                 </div>
 
+                <div>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', fontWeight: '700', color: '#0c2941', marginBottom: '4px' }}>
+                    <Lock size={12} color="#0d9488" />
+                    <span>Kallenavn (valgfritt – privat, deles aldri)</span>
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={40}
+                    placeholder="F.eks. Favoritt kald / Marciaski"
+                    value={editingSki.nickname || ''}
+                    onChange={(e) => setEditingSki({ ...editingSki, nickname: e.target.value })}
+                    style={{ width: '100%', minHeight: '44px', padding: '10px 12px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '14px', boxSizing: 'border-box' }}
+                  />
+                </div>
+
                 {isEditXC ? (
                   <>
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: '10px' }}>
@@ -6200,6 +6250,11 @@ export default function Home() {
                   <span style={{ background: '#0f172a', color: '#38bdf8', padding: '2px 8px', borderRadius: '6px', fontSize: '13px' }}>{bestSki.skiNumber || '#01'}</span>
                   <span>{bestSki.brand} {bestSki.model}</span>
                 </h2>
+                {bestSki.nickname && (
+                  <div style={{ fontSize: '13px', fontWeight: '700', color: '#0f766e', marginTop: '4px' }}>
+                    «{bestSki.nickname}»
+                  </div>
+                )}
                     <TrackStats ski={bestSki} />
                 <div style={{ marginTop: '8px', fontSize: '13px', color: '#475569', display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
                   <span>{bestSki.type}</span>
@@ -6235,6 +6290,11 @@ export default function Home() {
                       <span>{bestSki.brand} {bestSki.model}</span>
                       <span style={{ fontSize: '13px', color: '#94a3b8', fontWeight: '700' }}>{bestSki.skiNumber}</span>
                     </h2>
+                    {bestSki.nickname && (
+                      <div style={{ fontSize: '13px', fontWeight: '700', color: '#5eead4', marginTop: '4px' }}>
+                        «{bestSki.nickname}»
+                      </div>
+                    )}
                     <TrackStats ski={bestSki} />
                     <div style={{ marginTop: '6px', fontSize: '12px', color: '#cbd5e1', display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
                       <span>{bestSki.type}</span>
@@ -6326,7 +6386,7 @@ export default function Home() {
                               {ski.skiNumber} {ski.brand} {ski.model}
                             </div>
                             <div style={{ fontSize: '11px', color: '#64748b', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                              {ski.type}{ski.grind ? ` • Slip ${ski.grind}` : ''}
+                              {ski.nickname ? `«${ski.nickname}» • ` : ''}{ski.type}{ski.grind ? ` • Slip ${ski.grind}` : ''}
                             </div>
                           </div>
                         </div>
@@ -6372,6 +6432,7 @@ export default function Home() {
               </div>
             )}
             </>}
+            <InviteSkierControl variant="card" />
           </div>
         )}
 
@@ -6489,8 +6550,15 @@ export default function Home() {
                   const latestPrep = isXC ? null : getLatestAlpinePrep(ski);
                   return (
                   <div key={ski.id} style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '16px', padding: '14px', minWidth: 0 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}>
-                      <div style={{ minWidth: 0 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '10px' }}>
+                      <SkiThumbnail
+                        ski={ski}
+                        supabase={supabase}
+                        user={user}
+                        isCloudMode={isCloudMode}
+                        size={56}
+                      />
+                      <div style={{ minWidth: 0, flex: 1 }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                           <span style={{ background: '#0c2941', color: '#5eead4', padding: '2px 7px', borderRadius: '6px', fontWeight: '800', fontSize: '12px' }}>
                             {ski.skiNumber || '#01'}
@@ -6504,6 +6572,11 @@ export default function Home() {
                         <div style={{ fontWeight: '800', fontSize: '15px', color: '#0c2941', overflowWrap: 'anywhere', marginTop: '5px' }}>
                           {ski.brand} {ski.model}
                         </div>
+                        {ski.nickname && (
+                          <div style={{ fontSize: '12px', fontWeight: '700', color: '#0f766e', marginTop: '1px', overflowWrap: 'anywhere' }}>
+                            «{ski.nickname}»
+                          </div>
+                        )}
                         <div style={{ marginTop: '3px', fontSize: '12px', color: '#64748b' }}>
                           {isXC ? (
                             <>
@@ -6813,12 +6886,22 @@ export default function Home() {
               </button>
               <button
                 type="button"
+                onClick={() => setShowFeedbackModal(true)}
+                style={{ minHeight: '48px', width: '100%', textAlign: 'left', background: '#f0f9ff', border: '1px solid #bae6fd', color: '#0c2941', padding: '12px 14px', borderRadius: '12px', fontSize: '14px', fontWeight: '700', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px' }}
+              >
+                <MessageSquare size={17} color="#0284c7" />
+                Gi tilbakemelding (Beta)
+              </button>
+              <button
+                type="button"
                 onClick={handleLogout}
                 style={{ minHeight: '48px', width: '100%', textAlign: 'left', background: '#fef2f2', border: '1px solid #fecaca', color: '#b91c1c', padding: '12px 14px', borderRadius: '12px', fontSize: '14px', fontWeight: '800', cursor: 'pointer', marginTop: '4px' }}
               >
                 Logg ut
               </button>
             </section>
+
+            <InviteSkierControl variant="card" />
 
             {isCloudMode && usage?.owner===user.id && <details style={{background:'white',border:'1px solid #dbe5ea',borderRadius:18,padding:18,color:'#102b40'}}>
               <summary style={{fontWeight:800,cursor:'pointer'}}>Statistikk · SkiPark Pro</summary>
@@ -6880,10 +6963,31 @@ export default function Home() {
                 <button
                   type="button"
                   onClick={() => {
+                    const nextNum = getNextSkiNumber(skis.filter(s => s.memberId === activeMemberId));
+                    const draft = buildDuplicateSkiDraft(activeSki, nextNum);
+                    if (!draft) return;
+                    clearPendingReceiptAndPanel();
+                    setSavedSkiConfirmation(null);
+                    setRegisterError("");
+                    setNewSkiData(draft);
+                    setPurchaseDetailsOpen(Boolean(draft.season));
+                    setDuplicateNotice(`Duplisert fra ${activeSki.skiNumber || ''} ${activeSki.brand} ${activeSki.model}. Kun merke, modell, årsmodell, lengde, disiplin, type og kategori er kopiert. Ingenting lagres før du trykker Lagre.`);
+                    setRegisterMode("manual");
+                    setView("manual");
+                  }}
+                  style={{ minHeight: '44px', background: '#f8fafc', border: '1px solid #cbd5e1', color: '#0c2941', padding: '8px 12px', borderRadius: '10px', fontWeight: '700', fontSize: '12px', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                >
+                  <Copy size={14} color="#0284c7" />
+                  <span>Dupliser</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
                     setEditError("");
                     setEditingSki({
                       ...activeSki,
                       discipline: activeDisc,
+                      nickname: activeSki.nickname || "",
                       season: activeSki.season || "",
                       priorKm: activeSki.priorKm === null || activeSki.priorKm === undefined ? "" : String(activeSki.priorKm),
                       usageCondition: activeSki.usageCondition || "Ukjent",
@@ -6925,6 +7029,13 @@ export default function Home() {
                 )}
               </div>
               <h2 style={{ margin: '0 0 6px 0', fontSize: '22px', fontWeight: '800', color: '#0c2941', overflowWrap: 'anywhere' }}>{activeSki.brand} {activeSki.model}</h2>
+              {activeSki.nickname && (
+                <div style={{ fontSize: '14px', fontWeight: '700', color: '#0f766e', marginBottom: '8px', display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                  <Lock size={13} />
+                  <span>«{activeSki.nickname}»</span>
+                  <span style={{ fontSize: '11px', color: '#64748b', fontWeight: '600' }}>(privat)</span>
+                </div>
+              )}
 
               {isActiveXC ? (
                 <>
@@ -7018,6 +7129,18 @@ export default function Home() {
                 {activeSki.notes || 'Ingen spesifikke notater registrert for dette paret ennå.'}
               </p>
             </div>
+
+            {/* PRIVATE SKIBILDER (MAKS 5, KOMPRIMERT UTEN EXIF) */}
+            <SkiPhotoGallery
+              ski={activeSki}
+              supabase={supabase}
+              user={user}
+              isCloudMode={isCloudMode}
+              onUpdateSki={(nextSki) => {
+                const updated = skis.map(s => s.id === nextSki.id ? nextSki : s);
+                persistSkis(updated);
+              }}
+            />
 
             {/* KJØP OG HISTORIKK + PRIVAT KVITTERING & SLADDET VIDERESALGSKOPI */}
             <PurchaseHistorySummary ski={activeSki} />
@@ -7611,9 +7734,17 @@ export default function Home() {
                 return;
               }
 
+              const nickError = validateNickname(newSkiData.nickname);
+              if (nickError) {
+                setRegisterError(nickError);
+                return;
+              }
+
               const purchaseNorm = normalizePurchaseFields(newSkiData);
+              const cleanNickname = normalizeNickname(newSkiData.nickname);
               const rawNum = normalizeHashToken(newSkiData.skiNumber);
               const nextNum = getNextSkiNumber(skis.filter(s => s.memberId === activeMemberId));
+              setDuplicateNotice("");
 
               if (isRegXC) {
                 const rawTag = normalizeHashToken(newSkiData.tag);
@@ -7623,6 +7754,7 @@ export default function Home() {
                   memberId: activeMemberId,
                   discipline: "langrenn",
                   skiNumber: rawNum || nextNum,
+                  nickname: cleanNickname,
                   tag: rawTag,
                   brand: String(newSkiData.brand || "").trim(),
                   model: String(newSkiData.model || "").trim(),
@@ -7646,6 +7778,8 @@ export default function Home() {
                   goodOn: normalizeConditionMap(newSkiData.goodOn),
                   badOn: normalizeConditionMap(newSkiData.badOn),
                   ...purchaseNorm,
+                  photos: [],
+                  primaryPhotoId: null,
                   stravaKm: 0,
                   notes: String(newSkiData.notes || "").trim(),
                   maintenanceLog: []
@@ -7658,6 +7792,7 @@ export default function Home() {
                   memberId: activeMemberId,
                   discipline: regDisc,
                   skiNumber: rawNum || nextNum,
+                  nickname: cleanNickname,
                   tag: "",
                   brand: String(newSkiData.brand || "").trim(),
                   model: String(newSkiData.model || "").trim(),
@@ -7672,6 +7807,8 @@ export default function Home() {
                   skiDays: parseNumOrNull(newSkiData.skiDays) ?? 0,
                   preferredSurface: String(newSkiData.preferredSurface || "").trim(),
                   ...purchaseNorm,
+                  photos: [],
+                  primaryPhotoId: null,
                   grindHistory: [],
                   stravaKm: 0,
                   notes: String(newSkiData.notes || "").trim(),
@@ -7679,6 +7816,20 @@ export default function Home() {
                 }, { stayOnRegister: true });
               }
             }} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+
+              {duplicateNotice && (
+                <div style={{ background: '#f0f9ff', border: '1px solid #bae6fd', color: '#0c2941', padding: '10px 12px', borderRadius: '10px', fontSize: '12px', fontWeight: '600', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px', lineHeight: 1.4 }}>
+                  <span>{duplicateNotice}</span>
+                  <button
+                    type="button"
+                    onClick={() => setDuplicateNotice("")}
+                    aria-label="Lukk melding"
+                    style={{ background: 'none', border: 'none', color: '#475569', cursor: 'pointer', padding: '2px', flexShrink: 0 }}
+                  >
+                    <X size={15} />
+                  </button>
+                </div>
+              )}
 
               {registerError && (
                 <div style={{ background: '#fef2f2', border: '1px solid #fecaca', color: '#b91c1c', padding: '10px 12px', borderRadius: '10px', fontSize: '13px', fontWeight: '700' }}>
@@ -7735,6 +7886,21 @@ export default function Home() {
                     style={{ width: '100%', minHeight: '44px', border: '1px solid #cbd5e1', padding: '10px 11px', borderRadius: '10px', boxSizing: 'border-box', fontSize: '14px' }}
                   />
                 </div>
+              </div>
+
+              <div>
+                <label style={{ fontSize: '12px', fontWeight: '700', color: '#0c2941', display: 'flex', alignItems: 'center', gap: '5px', marginBottom: '4px' }}>
+                  <Lock size={12} color="#0d9488" />
+                  <span>Kallenavn (valgfritt – privat, deles aldri)</span>
+                </label>
+                <input
+                  type="text"
+                  maxLength={40}
+                  value={newSkiData.nickname || ''}
+                  onChange={(e) => { setNewSkiData({ ...newSkiData, nickname: e.target.value }); if (registerError) setRegisterError(""); }}
+                  placeholder="F.eks. Favoritt kald / Konkurransepar"
+                  style={{ width: '100%', minHeight: '44px', border: '1px solid #cbd5e1', padding: '10px 11px', borderRadius: '10px', boxSizing: 'border-box', fontSize: '14px' }}
+                />
               </div>
 
               {isRegXC ? (
@@ -7880,6 +8046,30 @@ export default function Home() {
           </div>
           );
         })()}
+
+        <footer style={{ marginTop: '20px', paddingTop: '12px', borderTop: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap', fontSize: '12px', color: '#64748b' }}>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+            <strong style={{ color: '#0c2941' }}>SkiPark Pro</strong>
+            <BetaBadge />
+          </span>
+          <button
+            type="button"
+            onClick={() => setShowFeedbackModal(true)}
+            style={{ minHeight: '44px', background: '#f0f9ff', border: '1px solid #bae6fd', color: '#0369a1', borderRadius: '10px', padding: '8px 12px', fontSize: '12px', fontWeight: '700', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+          >
+            <MessageSquare size={14} />
+            <span>Gi tilbakemelding</span>
+          </button>
+        </footer>
+
+        <FeedbackModal
+          open={showFeedbackModal}
+          onClose={() => setShowFeedbackModal(false)}
+          supabase={supabase}
+          user={user}
+          isCloudMode={isCloudMode}
+          pagePath={typeof window !== 'undefined' ? sanitizePagePath(window.location.pathname) : '/'}
+        />
 
       </div>
     </div>

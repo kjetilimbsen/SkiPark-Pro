@@ -59,6 +59,10 @@ import {
   FileSpreadsheet,
   ArrowLeft,
   ArrowRightLeft,
+  MessageSquare,
+  UserPlus,
+  Star,
+  ImagePlus,
 } from 'lucide-react';
 
 export {
@@ -120,6 +124,10 @@ export {
   FileSpreadsheet,
   ArrowLeft,
   ArrowRightLeft,
+  MessageSquare,
+  UserPlus,
+  Star,
+  ImagePlus,
 };
 
 // Eget linjeikon for ski (parallelle ski)
