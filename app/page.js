@@ -119,6 +119,8 @@ import {
   isEditableLogEntry,
   getHumidityBucketValue
 } from '../lib/experienceLog';
+import { evaluateSkiExperience } from '../lib/experienceRecommendations';
+import ExperienceInsightCard from '../components/ExperienceInsightCard';
 import {
   SkiIcon,
   GrindIcon,
@@ -1549,7 +1551,7 @@ function TrackStats({ski}) {
   const prep = log.filter(x=>x.date && ['Glider / Feste','Håndstruktur','Slip'].includes(x.type)).map(x=>String(x.date)).sort().pop();
   return <p style={{fontSize:13,margin:'8px 0'}}>Loggede skidager: {days.size} · Siste prepp: {prep || 'Ikke registrert'}</p>;
 }
-function MountainToday({ pairs, discipline, open, register, temp, surface: controlledSurface, onSurfaceChange }) {
+function MountainToday({ pairs, discipline, open, register, temp, humidity, snowType, activeMemberId, surface: controlledSurface, onSurfaceChange }) {
   const [localSurface, setLocalSurface] = useState('');
   const surface = controlledSurface !== undefined ? controlledSurface : localSurface;
   const setSurface = (val) => {
@@ -1559,12 +1561,36 @@ function MountainToday({ pairs, discipline, open, register, temp, surface: contr
   const date = getOsloTodayIso();
   const button = {minHeight:44, borderRadius:12, border:'1px solid #cbd5e1', fontWeight:700, background:'white', color:'#0c2941', padding:'8px 10px', cursor:'pointer'};
   const card = {padding:16, background:'white', borderRadius:18, border:'1px solid #dbe5eb', display:'grid', gap:12, minWidth:0, overflowWrap:'anywhere'};
-  const ranked = pairs.map(s => {
+  const conds = {
+    surface,
+    airTempC: typeof temp === 'number' && Number.isFinite(temp) ? temp : null,
+    humidity: typeof humidity === 'number' && Number.isFinite(humidity) ? getHumidityBucketValue(humidity) : '',
+    snowType: snowType || ''
+  };
+  const ranked = pairs.map((s, origIdx) => {
     const match = surface && (String(s.preferredSurface || '').toLowerCase().includes(surface.toLowerCase()) || (surface==='Løst' && /pudder|løssnø/.test(String(s.preferredSurface).toLowerCase())));
     const category = surface==='Løst' ? /freeride/i : surface==='Preparert' ? /^(SL|GS|allmountain)$/i : surface==='Hardt' ? /^(SL|GS)$/i : null;
     const fit = category?.test(s.alpineCategory || '');
-    return {s, score:match ? 2 : fit ? 1 : 0, reason:match ? 'Matcher registrert underlag' : 'Basert på kategori ' + s.alpineCategory};
-  }).sort((a,b)=>b.score-a.score);
+    const baseScore = match ? 2 : fit ? 1 : 0;
+    const reason = match ? 'Matcher registrert underlag' : 'Basert på kategori ' + s.alpineCategory;
+    const experienceInsight = evaluateSkiExperience(s, conds, {
+      baseScore,
+      todayIso: date,
+      activeMemberId,
+      expectedDiscipline: getSkiDiscipline(s)
+    });
+    return {
+      s,
+      baseScore,
+      score: experienceInsight.finalScore ?? baseScore,
+      experienceInsight,
+      reason,
+      origIdx
+    };
+  }).sort((a,b) => {
+    if (Math.abs(b.score - a.score) > 0.001) return b.score - a.score;
+    return a.origIdx - b.origIdx;
+  });
   return <>
 
     <section style={card}>
@@ -1572,14 +1598,15 @@ function MountainToday({ pairs, discipline, open, register, temp, surface: contr
       <div style={{display:'grid',gridTemplateColumns:'repeat(2, minmax(0,1fr))',gap:6}}>{['Preparert','Hardt','Isete','Løst'].map(x=><button key={x} type="button" aria-pressed={surface===x} style={{...button,background:surface===x?'#0c2941':'white',color:surface===x?'white':'#0c2941'}} onClick={()=>setSurface(surface===x?'':x)}>{x}</button>)}</div>
       {Number.isFinite(temp) && <div style={{fontSize:14}}><b>Glider · </b>{getWaxAdvice(temp, null, 'Skate').glide.split('.')[0]}</div>}
     </section>
-    {ranked.map(({s,score,reason})=>{
+    {ranked.map(({s,score,reason,experienceInsight})=>{
       const logs=(s.maintenanceLog || []).filter(x=>x.date && x.date<=date).sort((a,b)=>b.date.localeCompare(a.date));
       const days=new Set(logs.filter(x=>x.type==='Skidag / Notat').map(x=>x.date));
       const prep=logs.find(x=>['Gliding','Kantarbeid','Slip'].includes(x.type));
       const since=type=>{const last=logs.find(x=>x.type===type); return last ? [...days].filter(d=>d>last.date).length : 'Ukjent'};
       return <article key={s.id} style={card}>
-        {pairs.length>1 && score>0 && score===ranked[0].score && <strong style={{fontSize:13,color:'#0f766e'}}>Forslag · {reason}</strong>}
+        {pairs.length>1 && score>0 && score===ranked[0].score && <strong style={{fontSize:13,color:'#0f766e'}}>Forslag · {reason}{experienceInsight.matchCount > 0 ? ' + erfaring' : ''}</strong>}
         <div><small>{discipline} · {s.skiNumber}</small><h3 style={{margin:'4px 0'}}>{s.brand} {s.model}</h3>{s.nickname && <div style={{fontSize:12,fontWeight:700,color:'#0f766e'}}>«{s.nickname}»</div>}</div>
+        <ExperienceInsightCard insight={experienceInsight} ski={s} variant="light" />
         <div style={{fontSize:14}}>Siste prepp · {prep ? prep.type+' '+prep.date : 'Ikke registrert'}</div>
         <div style={{display:'grid',gap:6,background:'#f1f5f9',padding:12,borderRadius:12,fontSize:13}}><b>{s.skiDays || 0} skidager</b>{['Gliding','Kantarbeid'].map(type=><div key={type}>Loggede dager siden {type.toLowerCase()} · {since(type)}</div>)}</div>
         <button type="button" disabled={days.has(date)} style={{...button,background:days.has(date)?'#e0f2f1':'#0c2941',color:days.has(date)?'#115e59':'white'}} onClick={()=>register(s.id,date)}>{days.has(date)?'Skidag registrert i dag':'Registrer dagens skidag'}</button>
@@ -4190,10 +4217,41 @@ export default function Home() {
       }
     }
 
-    const finalScore = hasCriteria ? Math.max(10, Math.min(100, Math.round(score))) : 50;
+    const baseScore = hasCriteria ? Math.max(10, Math.min(100, Math.round(score))) : 50;
+
+    // Erfaringsbasert moderat justering (Steg 2) — ren lokal beregning kun for langrenn, aktiv løper og dette paret
+    let experienceInsight = null;
+    if (getSkiDiscipline(ski) === "langrenn") {
+      const waxHint = getWaxAdvice(t, weatherData?.humidity, ski.type || "Klassisk");
+      let kickHint = waxHint?.kick || "";
+      if (ski.type === "Klassisk" && todaySnowType === "is") kickHint = "isklister";
+      else if (ski.type === "Klassisk" && todaySnowType === "vat") kickHint = "våtklister";
+      experienceInsight = evaluateSkiExperience(
+        ski,
+        {
+          snowType: todaySnowType,
+          track: todayTrack,
+          airTempC: typeof t === "number" && Number.isFinite(t) ? t : null,
+          humidity: humBucket || "",
+          prep: kickHint,
+          prepStrict: false
+        },
+        {
+          baseScore,
+          todayIso: getOsloTodayIso(),
+          activeMemberId,
+          expectedDiscipline: "langrenn",
+          isWeightMatch
+        }
+      );
+    }
+
+    const finalScore = experienceInsight ? experienceInsight.finalScore : baseScore;
 
     return {
       matchScore: finalScore,
+      baseMatchScore: baseScore,
+      experienceInsight,
       hasMatch: true,
       hasCriteria,
       reasons,
@@ -6423,7 +6481,7 @@ export default function Home() {
 
             {selectedSpot && <LocalSnow key={[selectedSpot.lat,selectedSpot.lon,dayDisc?.id].join(':')} spot={selectedSpot} tour={dayDisc?.id==='topptur'} xc={!mountain} current={todaySnowType} apply={setTodaySnowType}/>}
             {!selectedSpot&&dayDisc?.id==='topptur'&&<a href="https://www.varsom.no/snoskred/">Velg sted for skredvarsel eller åpne Varsom ↗</a>}
-            {mountain ? <MountainToday key={prefKey+dayDisc.id} pairs={dayPairs} discipline={getDisciplineLabel(dayDisc.id)} temp={isWeatherReady ? weatherData?.temp : null} surface={todayMountainSurface} onSurfaceChange={setTodayMountainSurface} open={id=>{setSelectedSkiId(id);setView('detail')}} register={(id,date)=>persistSkis(skis.map(s=>s.id!==id || (s.maintenanceLog||[]).some(x=>x.type==='Skidag / Notat' && x.date===date) ? s : {...s,skiDays:(Number(s.skiDays)||0)+1,maintenanceLog:[{id:makeUuid(),date,type:'Skidag / Notat',source:'manual',title:'Skidag',createdAt:new Date().toISOString()},...(s.maintenanceLog||[])]}))} /> : <>
+            {mountain ? <MountainToday key={prefKey+dayDisc.id} pairs={dayPairs} discipline={getDisciplineLabel(dayDisc.id)} temp={isWeatherReady ? weatherData?.temp : null} humidity={isWeatherReady ? weatherData?.humidity : null} snowType={todaySnowType} activeMemberId={activeMemberId} surface={todayMountainSurface} onSurfaceChange={setTodayMountainSurface} open={id=>{setSelectedSkiId(id);setView('detail')}} register={(id,date)=>persistSkis(skis.map(s=>s.id!==id || (s.maintenanceLog||[]).some(x=>x.type==='Skidag / Notat' && x.date===date) ? s : {...s,skiDays:(Number(s.skiDays)||0)+1,maintenanceLog:[{id:makeUuid(),date,type:'Skidag / Notat',source:'manual',title:'Skidag',createdAt:new Date().toISOString()},...(s.maintenanceLog||[])]}))} /> : <>
             {/* STILART-FILTER */}
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '6px', background: '#f1f5f9', padding: '4px', borderRadius: '14px' }}>
               {[
@@ -6564,6 +6622,7 @@ export default function Home() {
                   <span>• {bestSki.lengthCm ? `${bestSki.lengthCm} cm` : 'Lengde ikke oppgitt'}</span>
                   <span>• Slip: <strong style={{ color: '#0f172a' }}>{bestSki.grind || 'Ikke oppgitt'}</strong></span>
                 </div>
+                <ExperienceInsightCard insight={bestSki.experienceInsight} ski={bestSki} variant="light" />
                 <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '14px' }}>
                   <button
                     type="button"
@@ -6643,6 +6702,7 @@ export default function Home() {
                     <span>FBW: <strong style={{ color: '#fff' }}>{bestSki.fbw !== null && bestSki.fbw !== undefined && bestSki.fbw !== "" ? `${bestSki.fbw} mm` : 'Ikke målt'}</strong></span>
                     <span>Binding: <strong style={{ color: '#5eead4' }}>{bestSki.bindingRecommendation}</strong></span>
                   </div>
+                  <ExperienceInsightCard insight={bestSki.experienceInsight} ski={bestSki} variant="dark" />
                 </div>
 
                 <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
@@ -6674,31 +6734,36 @@ export default function Home() {
                   {rankedSkis.map((ski, index) => {
                     const isTop = index === 0;
                     return (
-                      <button
+                      <div
                         key={ski.id}
-                        type="button"
-                        onClick={() => { setSelectedSkiId(ski.id); setView("detail"); }}
-                        style={{ textAlign: 'left', width: '100%', minHeight: '56px', background: isTop ? '#f0fdf4' : '#f8fafc', border: isTop ? '1.5px solid #22c55e' : '1px solid #e2e8f0', borderRadius: '14px', padding: '10px 12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', cursor: 'pointer' }}
+                        style={{ width: '100%', boxSizing: 'border-box', background: isTop ? '#f0fdf4' : '#f8fafc', border: isTop ? '1.5px solid #22c55e' : '1px solid #e2e8f0', borderRadius: '14px', padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: '4px' }}
                       >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
-                          <span style={{ width: '30px', height: '30px', borderRadius: '10px', background: isTop ? '#16a34a' : '#cbd5e1', color: isTop ? '#ffffff' : '#0f172a', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: '900', fontSize: '13px', flexShrink: 0 }}>
-                            {index + 1}
-                          </span>
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ fontWeight: '800', fontSize: '14px', color: '#0f172a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                              {ski.skiNumber} {ski.brand} {ski.model}
-                            </div>
-                            <div style={{ fontSize: '11px', color: '#64748b', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                              {ski.nickname ? `«${ski.nickname}» • ` : ''}{ski.type}{ski.grind ? ` • Slip ${ski.grind}` : ''}
+                        <button
+                          type="button"
+                          onClick={() => { setSelectedSkiId(ski.id); setView("detail"); }}
+                          style={{ textAlign: 'left', width: '100%', minHeight: '44px', background: 'transparent', border: 'none', padding: 0, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', cursor: 'pointer' }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
+                            <span style={{ width: '30px', height: '30px', borderRadius: '10px', background: isTop ? '#16a34a' : '#cbd5e1', color: isTop ? '#ffffff' : '#0f172a', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: '900', fontSize: '13px', flexShrink: 0 }}>
+                              {index + 1}
+                            </span>
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontWeight: '800', fontSize: '14px', color: '#0f172a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                {ski.skiNumber} {ski.brand} {ski.model}
+                              </div>
+                              <div style={{ fontSize: '11px', color: '#64748b', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                {ski.nickname ? `«${ski.nickname}» • ` : ''}{ski.type}{ski.grind ? ` • Slip ${ski.grind}` : ''}
+                              </div>
                             </div>
                           </div>
-                        </div>
-                        {ski.matchScore !== null && (
-                          <span style={{ fontSize: '16px', fontWeight: '900', color: ski.matchScore >= 85 ? '#16a34a' : (ski.matchScore >= 70 ? '#0284c7' : '#ea580c'), flexShrink: 0 }}>
-                            {ski.matchScore}%
-                          </span>
-                        )}
-                      </button>
+                          {ski.matchScore !== null && (
+                            <span style={{ fontSize: '16px', fontWeight: '900', color: ski.matchScore >= 85 ? '#16a34a' : (ski.matchScore >= 70 ? '#0284c7' : '#ea580c'), flexShrink: 0 }}>
+                              {ski.matchScore}%
+                            </span>
+                          )}
+                        </button>
+                        <ExperienceInsightCard insight={ski.experienceInsight} ski={ski} variant="light" />
+                      </div>
                     );
                   })}
                 </div>
