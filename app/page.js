@@ -121,6 +121,7 @@ import {
 } from '../lib/experienceLog';
 import { evaluateSkiExperience } from '../lib/experienceRecommendations';
 import ExperienceInsightCard from '../components/ExperienceInsightCard';
+import SkiAdvisorModal from '../components/SkiAdvisorModal';
 import {
   SkiIcon,
   GrindIcon,
@@ -1742,11 +1743,16 @@ export default function Home() {
   const [skiPhotoUploadStatus, setSkiPhotoUploadStatus] = useState("");
   const [purchaseDetailsOpen, setPurchaseDetailsOpen] = useState(false);
   const [showFeedbackModal, setShowFeedbackModal] = useState(false);
+  const [advisorModal, setAdvisorModal] = useState(null);
   const [duplicateNotice, setDuplicateNotice] = useState("");
 
   // Medlemmer
   const [members, setMembers] = useState([]);
   const [activeMemberId, setActiveMemberId] = useState("");
+
+  useEffect(() => {
+    setAdvisorModal(null);
+  }, [user?.id, activeMemberId]);
   const [showAddMember, setShowAddMember] = useState(false);
   const [newMemberName, setNewMemberName] = useState("");
   const [newMemberWeight, setNewMemberWeight] = useState("");
@@ -4318,6 +4324,16 @@ export default function Home() {
   const dayPairs=memberSkis.filter(s=>getSkiDiscipline(s)===dayDisc?.id);
   const mountain=dayPairs.length>0 && !isCrossCountrySki(dayPairs[0]);
 
+  const advisorDataRevision = memberSkis.map((s) => {
+    const logs = Array.isArray(s.maintenanceLog) ? s.maintenanceLog : [];
+    const grinds = Array.isArray(s.grindHistory) ? s.grindHistory : [];
+    const lastLogSig = logs.length > 0
+      ? `${logs[0]?.id || ''}:${logs[0]?.updatedAt || logs[0]?.date || ''}:${String(logs[0]?.comment || logs[0]?.title || '').length}`
+      : '0';
+    const noteLen = String(s.notes || '').length;
+    return `${s.id}:${s.brand || ''}:${s.model || ''}:${s.nickname || ''}:${s.grind || ''}:${noteLen}:${logs.length}:${grinds.length}:${lastLogSig}`;
+  }).join('|');
+
   const searchedSkis = memberSkisWithScore.filter(s => {
     const disc = getSkiDiscipline(s);
     if (parkDisciplineFilter !== "all" && disc !== parkDisciplineFilter) return false;
@@ -6479,6 +6495,36 @@ export default function Home() {
         {view === "recommender" && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginTop: '12px', marginBottom: '20px' }}>
 
+            <button
+              type="button"
+              onClick={() => setAdvisorModal({ scope: 'all_active', skiId: null })}
+              style={{
+                width: '100%',
+                minHeight: '46px',
+                padding: '10px 14px',
+                borderRadius: '14px',
+                border: '1px solid #bae6fd',
+                background: '#f0f9ff',
+                color: '#0c2941',
+                fontSize: '13px',
+                fontWeight: '800',
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '8px'
+              }}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                <MessageSquare size={16} color="#0369a1" />
+                <span>Skirådgiveren</span>
+                <BetaBadge />
+              </span>
+              <span style={{ fontSize: '11px', fontWeight: '700', color: '#0369a1' }}>
+                Spør om egne ski
+              </span>
+            </button>
+
             {selectedSpot && <LocalSnow key={[selectedSpot.lat,selectedSpot.lon,dayDisc?.id].join(':')} spot={selectedSpot} tour={dayDisc?.id==='topptur'} xc={!mountain} current={todaySnowType} apply={setTodaySnowType}/>}
             {!selectedSpot&&dayDisc?.id==='topptur'&&<a href="https://www.varsom.no/snoskred/">Velg sted for skredvarsel eller åpne Varsom ↗</a>}
             {mountain ? <MountainToday key={prefKey+dayDisc.id} pairs={dayPairs} discipline={getDisciplineLabel(dayDisc.id)} temp={isWeatherReady ? weatherData?.temp : null} humidity={isWeatherReady ? weatherData?.humidity : null} snowType={todaySnowType} activeMemberId={activeMemberId} surface={todayMountainSurface} onSurfaceChange={setTodayMountainSurface} open={id=>{setSelectedSkiId(id);setView('detail')}} register={(id,date)=>persistSkis(skis.map(s=>s.id!==id || (s.maintenanceLog||[]).some(x=>x.type==='Skidag / Notat' && x.date===date) ? s : {...s,skiDays:(Number(s.skiDays)||0)+1,maintenanceLog:[{id:makeUuid(),date,type:'Skidag / Notat',source:'manual',title:'Skidag',createdAt:new Date().toISOString()},...(s.maintenanceLog||[])]}))} /> : <>
@@ -7621,6 +7667,36 @@ export default function Home() {
               confirmDeleteId={confirmDeleteLogKey}
               setConfirmDeleteId={setConfirmDeleteLogKey}
             />
+
+            <button
+              type="button"
+              onClick={() => setAdvisorModal({ scope: 'selected', skiId: activeSki.id })}
+              style={{
+                width: '100%',
+                minHeight: '46px',
+                padding: '10px 14px',
+                borderRadius: '14px',
+                border: '1px solid #bae6fd',
+                background: '#f0f9ff',
+                color: '#0c2941',
+                fontSize: '13px',
+                fontWeight: '800',
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '8px'
+              }}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                <MessageSquare size={16} color="#0369a1" />
+                <span>Skirådgiveren</span>
+                <BetaBadge />
+              </span>
+              <span style={{ fontSize: '11px', fontWeight: '700', color: '#0369a1' }}>
+                Spør om dette paret
+              </span>
+            </button>
 
             {/* NOTATER */}
             <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '16px', padding: '16px' }}>
@@ -8896,6 +8972,35 @@ export default function Home() {
             onClose={() => setManualLogEditModal(null)}
           />
         )}
+
+        <SkiAdvisorModal
+          open={Boolean(advisorModal)}
+          onClose={() => setAdvisorModal(null)}
+          skis={memberSkis}
+          activeMemberId={activeMemberId}
+          memberName={currentMember?.name || 'Meg'}
+          initialSelectedSkiId={advisorModal?.skiId || null}
+          initialScope={advisorModal?.scope || 'all_active'}
+          dataRevision={advisorDataRevision}
+          todayContext={{
+            discipline: dayDisc?.id || null,
+            isWeatherReady,
+            airTempC: isWeatherReady && typeof weatherData?.temp === 'number' && Number.isFinite(weatherData.temp) ? weatherData.temp : null,
+            humidity: isWeatherReady && typeof weatherData?.humidity === 'number' && Number.isFinite(weatherData.humidity) ? getHumidityBucketValue(weatherData.humidity) : '',
+            snowType: todaySnowType || '',
+            track: todayTrack || '',
+            surface: todayMountainSurface || '',
+            locationName: selectedSpot?.name || '',
+            rankedXcSkis: memberCrossCountrySkis
+          }}
+          supabase={supabase}
+          user={user}
+          isCloudMode={isCloudMode}
+          onOpenSki={(id) => {
+            setSelectedSkiId(id);
+            setView('detail');
+          }}
+        />
 
       </div>
     </div>
