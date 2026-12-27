@@ -99,6 +99,26 @@ import {
   validateAlpineOrTouringInput,
   getLatestAlpinePrep
 } from '../lib/disciplines';
+import ExperienceLogSection, {
+  ExperienceFormModal,
+  ManualLogEditModal,
+  InlineDeleteConfirm,
+  RatingBadges,
+  ConditionChips
+} from '../components/ExperienceLogSection';
+import {
+  getOsloTodayIso,
+  decorateLogEntriesWithIds,
+  addExperienceEntryToSki,
+  updateLogEntryOnSki,
+  deleteLogEntryFromSki,
+  deleteGrindHistoryEntry,
+  isProtectedEntry,
+  isStravaSourceEntry,
+  isExperienceEntry,
+  isEditableLogEntry,
+  getHumidityBucketValue
+} from '../lib/experienceLog';
 import {
   SkiIcon,
   GrindIcon,
@@ -1529,9 +1549,14 @@ function TrackStats({ski}) {
   const prep = log.filter(x=>x.date && ['Glider / Feste','Håndstruktur','Slip'].includes(x.type)).map(x=>String(x.date)).sort().pop();
   return <p style={{fontSize:13,margin:'8px 0'}}>Loggede skidager: {days.size} · Siste prepp: {prep || 'Ikke registrert'}</p>;
 }
-function MountainToday({ pairs, discipline, open, register, temp }) {
-  const [surface, setSurface] = useState('');
-  const date = new Date().toLocaleDateString('sv-SE');
+function MountainToday({ pairs, discipline, open, register, temp, surface: controlledSurface, onSurfaceChange }) {
+  const [localSurface, setLocalSurface] = useState('');
+  const surface = controlledSurface !== undefined ? controlledSurface : localSurface;
+  const setSurface = (val) => {
+    setLocalSurface(val);
+    if (onSurfaceChange) onSurfaceChange(val);
+  };
+  const date = getOsloTodayIso();
   const button = {minHeight:44, borderRadius:12, border:'1px solid #cbd5e1', fontWeight:700, background:'white', color:'#0c2941', padding:'8px 10px', cursor:'pointer'};
   const card = {padding:16, background:'white', borderRadius:18, border:'1px solid #dbe5eb', display:'grid', gap:12, minWidth:0, overflowWrap:'anywhere'};
   const ranked = pairs.map(s => {
@@ -1717,14 +1742,14 @@ export default function Home() {
   const [sortBy, setSortBy] = useState("number");
   const [recommenderStyle, setRecommenderStyle] = useState("Alle");
   const [todaySnowType, setTodaySnowType] = useState("");
-
   const [todayTrack, setTodayTrack] = useState("");
+  const [todayMountainSurface, setTodayMountainSurface] = useState("");
   const [todayPrefs,setTodayPrefs]=useState({});
 
   // Yr Steder
   const [spots, setSpots] = useState(DEFAULT_SPOTS);
   const [selectedSpot, setSelectedSpot] = useState(DEFAULT_SPOTS[0]);
-  useEffect(()=>{setTodaySnowType('');setTodayTrack('')},[selectedSpot?.lat,selectedSpot?.lon]);
+  useEffect(()=>{setTodaySnowType('');setTodayTrack('');setTodayMountainSurface('')},[selectedSpot?.lat,selectedSpot?.lon]);
   const [showSpotModal, setShowSpotModal] = useState(false);
   const [spotSearchQuery, setSpotSearchQuery] = useState("");
   const [spotSearchResults, setSpotSearchResults] = useState([]);
@@ -1772,13 +1797,20 @@ export default function Home() {
   const [logAirTemp, setLogAirTemp] = useState("");
   const [logSnowTemp, setLogSnowTemp] = useState("");
   const [logPreppSearch, setLogPreppSearch] = useState("");
-  const [grindDateInput, setGrindDateInput] = useState(() => new Date().toISOString().split("T")[0]);
+  const [grindDateInput, setGrindDateInput] = useState(() => getOsloTodayIso());
   const [grindCodeInput, setGrindCodeInput] = useState("");
   const [grindNoteInput, setGrindNoteInput] = useState("");
   const [parkDisciplineFilter, setParkDisciplineFilter] = useState("all");
   const [alpineLogType, setAlpineLogType] = useState("Kantarbeid");
-  const [alpineLogDate, setAlpineLogDate] = useState(() => new Date().toISOString().split("T")[0]);
+  const [alpineLogDate, setAlpineLogDate] = useState(() => getOsloTodayIso());
   const [alpineLogNote, setAlpineLogNote] = useState("");
+
+  // Erfaringslogg & redigering/sletting av logger (Trinn 1)
+  const [experienceModal, setExperienceModal] = useState(null);
+  const [manualLogEditModal, setManualLogEditModal] = useState(null);
+  const [confirmDeleteLogKey, setConfirmDeleteLogKey] = useState(null);
+  const [confirmDeleteGrindIdx, setConfirmDeleteGrindIdx] = useState(null);
+  const [logActionFeedback, setLogActionFeedback] = useState("");
 
   // Forvalgsdatabase (Preset filter & søk)
   const [presetBrandFilter, setPresetBrandFilter] = useState("Alle");
@@ -1815,6 +1847,21 @@ export default function Home() {
   useEffect(() => { skisRef.current = skis; }, [skis]);
   useEffect(() => { preppInventoryRef.current = preppInventory; }, [preppInventory]);
   useEffect(() => { activeMemberIdRef.current = activeMemberId; }, [activeMemberId]);
+
+  // Isoler åpne erfarings-/slettedialoger ved bytte av konto, løper eller skipar
+  useEffect(() => {
+    setExperienceModal(null);
+    setManualLogEditModal(null);
+    setConfirmDeleteLogKey(null);
+    setConfirmDeleteGrindIdx(null);
+    setLogActionFeedback("");
+  }, [user?.id, activeMemberId]);
+
+  useEffect(() => {
+    setConfirmDeleteLogKey(null);
+    setConfirmDeleteGrindIdx(null);
+    setLogActionFeedback("");
+  }, [selectedSkiId, view]);
 
   const saveCloudMeta = (scope, meta) => {
     cloudMetaRef.current = meta;
@@ -4296,6 +4343,83 @@ export default function Home() {
     if (typeof window !== "undefined") window.scrollTo({ top: 0, behavior: "instant" });
   };
 
+  const buildTodayConditionsForSki = (targetSki) => {
+    const disc = getSkiDiscipline(targetSki);
+    const out = {};
+    if (isWeatherReady) {
+      if (selectedSpot?.name) out.location = selectedSpot.name;
+      if (typeof weatherData?.temp === "number" && Number.isFinite(weatherData.temp)) out.airTempC = weatherData.temp;
+      if (typeof weatherData?.humidity === "number" && Number.isFinite(weatherData.humidity)) {
+        out.humidity = getHumidityBucketValue(weatherData.humidity);
+      }
+    }
+    if (todaySnowType) out.snowType = todaySnowType;
+    if (disc === "langrenn") {
+      if (todayTrack) out.track = todayTrack;
+    } else if (todayMountainSurface) {
+      out.surface = todayMountainSurface;
+    }
+    return out;
+  };
+
+  const handleSaveExperienceEntry = (input) => {
+    if (!experienceModal?.skiId) return { ok: false, error: "Fant ikke skiparet." };
+    const targetSki = skis.find(s => s.id === experienceModal.skiId && (s.memberId === activeMemberId || s.memberId === "all"));
+    if (!targetSki) return { ok: false, error: "Fant ikke skiparet for aktiv løper." };
+
+    const res = experienceModal.entry
+      ? updateLogEntryOnSki(targetSki, experienceModal.entry._entryId || experienceModal.entry.id, input, { mode: "experience" })
+      : addExperienceEntryToSki(targetSki, input);
+
+    if (!res.ok) return res;
+    persistSkis(skis.map(s => s.id === targetSki.id ? res.ski : s));
+    setExperienceModal(null);
+    setLogActionFeedback(experienceModal.entry ? "Erfaring oppdatert." : "Erfaring lagret.");
+    return { ok: true };
+  };
+
+  const handleSaveManualLogEdit = (input) => {
+    if (!manualLogEditModal?.skiId || !manualLogEditModal?.entry) return { ok: false, error: "Fant ikke loggposten." };
+    const targetSki = skis.find(s => s.id === manualLogEditModal.skiId && (s.memberId === activeMemberId || s.memberId === "all"));
+    if (!targetSki) return { ok: false, error: "Fant ikke skiparet for aktiv løper." };
+
+    const res = updateLogEntryOnSki(
+      targetSki,
+      manualLogEditModal.entry._entryId || manualLogEditModal.entry.id,
+      input,
+      { mode: "manual" }
+    );
+    if (!res.ok) return res;
+    persistSkis(skis.map(s => s.id === targetSki.id ? res.ski : s));
+    setManualLogEditModal(null);
+    setLogActionFeedback("Loggpost oppdatert.");
+    return { ok: true };
+  };
+
+  const handleDeleteLogEntry = (skiId, entryId) => {
+    const targetSki = skis.find(s => s.id === skiId && (s.memberId === activeMemberId || s.memberId === "all"));
+    if (!targetSki) return;
+    const res = deleteLogEntryFromSki(targetSki, entryId);
+    if (!res.ok) {
+      setLogActionFeedback(res.error || "Kunne ikke slette posten.");
+      setConfirmDeleteLogKey(null);
+      return;
+    }
+    persistSkis(skis.map(s => s.id === targetSki.id ? res.ski : s));
+    setConfirmDeleteLogKey(null);
+    setLogActionFeedback("Loggpost slettet.");
+  };
+
+  const handleDeleteGrindEntry = (skiId, grindIdx) => {
+    const targetSki = skis.find(s => s.id === skiId && (s.memberId === activeMemberId || s.memberId === "all"));
+    if (!targetSki) return;
+    const res = deleteGrindHistoryEntry(targetSki, grindIdx);
+    if (!res.ok) return;
+    persistSkis(skis.map(s => s.id === targetSki.id ? res.ski : s));
+    setConfirmDeleteGrindIdx(null);
+    setLogActionFeedback("Slippost slettet.");
+  };
+
   const combinedHistoryEntries = (() => {
     const targetSkis = historySkiFilter === "all"
       ? memberSkis
@@ -4304,41 +4428,59 @@ export default function Home() {
     const rows = [];
     for (const s of targetSkis) {
       const skiLabel = `${s.skiNumber || ''} ${s.brand || ''} ${s.model || ''}`.trim();
-      const logArr = Array.isArray(s.maintenanceLog) ? s.maintenanceLog : [];
-      for (const l of logArr) {
-        const key = `${s.id}|${l.date || ''}|${l.type || ''}|${l.title || ''}`;
+      const decorated = decorateLogEntriesWithIds(s);
+      for (const l of decorated) {
+        const key = l.id ? `${s.id}|id:${l.id}` : `${s.id}|${l.date || ''}|${l.type || ''}|${l.title || ''}|${l.stravaActivityId || ''}`;
         if (seen.has(key)) continue;
         seen.add(key);
         rows.push({
+          ski: s,
           skiId: s.id,
           skiNumber: s.skiNumber || '#01',
           skiLabel,
+          entryKey: `${s.id}:${l._entryId}`,
+          entryId: l._entryId,
+          rawEntry: l,
+          sourceKind: "log",
           date: l.date || '',
           type: l.type || 'Notat',
-          title: l.title || '',
+          title: l.comment || l.title || '',
           airTempC: l.airTempC,
-          snowTempC: l.snowTempC
+          snowTempC: l.snowTempC,
+          createdAt: l.createdAt || l.updatedAt || ''
         });
       }
       const grindArr = Array.isArray(s.grindHistory) ? s.grindHistory : [];
-      for (const g of grindArr) {
+      grindArr.forEach((g, gIdx) => {
         const title = `${g.code || ''}${g.note ? ' – ' + g.note : ''}`.trim();
+        const linked = g.logId && decorated.some(d => d.id === g.logId);
+        const dupTitle = decorated.some(d => d.type === 'Slip' && String(d.date || '') === String(g.date || '') && String(d.title || '').trim() === title);
+        if (linked || dupTitle) return;
         const key = `${s.id}|${g.date || ''}|Slip|${title}`;
-        if (seen.has(key)) continue;
+        if (seen.has(key)) return;
         seen.add(key);
         rows.push({
+          ski: s,
           skiId: s.id,
           skiNumber: s.skiNumber || '#01',
           skiLabel,
+          entryKey: `${s.id}:grind:${gIdx}`,
+          grindIndex: gIdx,
+          sourceKind: "grind",
           date: g.date || '',
           type: 'Slip',
           title,
           airTempC: undefined,
-          snowTempC: undefined
+          snowTempC: undefined,
+          createdAt: ''
         });
-      }
+      });
     }
-    return rows.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+    return rows.sort((a, b) => {
+      const d = String(b.date || '').localeCompare(String(a.date || ''));
+      if (d !== 0) return d;
+      return String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
+    });
   })();
 
   return (
@@ -6281,7 +6423,7 @@ export default function Home() {
 
             {selectedSpot && <LocalSnow key={[selectedSpot.lat,selectedSpot.lon,dayDisc?.id].join(':')} spot={selectedSpot} tour={dayDisc?.id==='topptur'} xc={!mountain} current={todaySnowType} apply={setTodaySnowType}/>}
             {!selectedSpot&&dayDisc?.id==='topptur'&&<a href="https://www.varsom.no/snoskred/">Velg sted for skredvarsel eller åpne Varsom ↗</a>}
-            {mountain ? <MountainToday key={prefKey+dayDisc.id} pairs={dayPairs} discipline={getDisciplineLabel(dayDisc.id)} temp={isWeatherReady ? weatherData?.temp : null} open={id=>{setSelectedSkiId(id);setView('detail')}} register={(id,date)=>persistSkis(skis.map(s=>s.id!==id || (s.maintenanceLog||[]).some(x=>x.type==='Skidag / Notat' && x.date===date) ? s : {...s,skiDays:(Number(s.skiDays)||0)+1,maintenanceLog:[{date,type:'Skidag / Notat',title:'Skidag'},...(s.maintenanceLog||[])]}))} /> : <>
+            {mountain ? <MountainToday key={prefKey+dayDisc.id} pairs={dayPairs} discipline={getDisciplineLabel(dayDisc.id)} temp={isWeatherReady ? weatherData?.temp : null} surface={todayMountainSurface} onSurfaceChange={setTodayMountainSurface} open={id=>{setSelectedSkiId(id);setView('detail')}} register={(id,date)=>persistSkis(skis.map(s=>s.id!==id || (s.maintenanceLog||[]).some(x=>x.type==='Skidag / Notat' && x.date===date) ? s : {...s,skiDays:(Number(s.skiDays)||0)+1,maintenanceLog:[{id:makeUuid(),date,type:'Skidag / Notat',source:'manual',title:'Skidag',createdAt:new Date().toISOString()},...(s.maintenanceLog||[])]}))} /> : <>
             {/* STILART-FILTER */}
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '6px', background: '#f1f5f9', padding: '4px', borderRadius: '14px' }}>
               {[
@@ -6817,14 +6959,34 @@ export default function Home() {
                   ))}
                 </select>
               </div>
-              {historySkiFilter !== "all" && (
-                <button
-                  type="button"
-                  onClick={() => { setSelectedSkiId(historySkiFilter); setView("detail"); }}
-                  style={{ alignSelf: 'flex-start', minHeight: '44px', background: '#0284c7', color: '#fff', border: 'none', borderRadius: '10px', padding: '8px 14px', fontSize: '13px', fontWeight: '700', cursor: 'pointer' }}
-                >
-                  + Logg tur, prepp eller slip
-                </button>
+              {historySkiFilter !== "all" && (() => {
+                const filterSkiObj = memberSkis.find(s => s.id === historySkiFilter);
+                return (
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                    {filterSkiObj && (
+                      <button
+                        type="button"
+                        onClick={() => setExperienceModal({ skiId: filterSkiObj.id, ski: filterSkiObj, entry: null, linkedTrip: null })}
+                        style={{ minHeight: '44px', background: '#0c2941', color: '#fff', border: 'none', borderRadius: '10px', padding: '8px 14px', fontSize: '13px', fontWeight: '800', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                      >
+                        <Plus size={15} color="#5eead4" />
+                        <span>Legg til erfaring</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => { setSelectedSkiId(historySkiFilter); setView("detail"); }}
+                      style={{ minHeight: '44px', background: '#f8fafc', color: '#0c2941', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '8px 14px', fontSize: '13px', fontWeight: '700', cursor: 'pointer' }}
+                    >
+                      Åpne skikort
+                    </button>
+                  </div>
+                );
+              })()}
+              {logActionFeedback && (
+                <div role="status" style={{ fontSize: '12px', fontWeight: '700', color: '#0f766e', background: '#f0fdfa', border: '1px solid #99f6e4', borderRadius: '10px', padding: '8px 10px' }}>
+                  {logActionFeedback}
+                </div>
               )}
             </div>
 
@@ -6843,30 +7005,130 @@ export default function Home() {
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                {combinedHistoryEntries.map((item, idx) => (
-                  <button
-                    key={`${item.skiId}-${item.date}-${idx}`}
-                    type="button"
-                    onClick={() => { setSelectedSkiId(item.skiId); setView("detail"); }}
-                    style={{ textAlign: 'left', width: '100%', background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '14px', padding: '12px 14px', cursor: 'pointer', display: 'flex', flexDirection: 'column', gap: '4px' }}
-                  >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                      <span style={{ fontSize: '12px', fontWeight: '800', color: '#0f172a' }}>{item.skiLabel}</span>
-                      <span style={{ fontSize: '11px', color: '#64748b', fontWeight: '600' }}>{item.date}</span>
-                    </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                      <span style={{ fontSize: '11px', fontWeight: '800', background: item.type === 'Slip' ? '#f1f5f9' : '#e0f2fe', color: item.type === 'Slip' ? '#334155' : '#0369a1', padding: '2px 7px', borderRadius: '6px' }}>
-                        {item.type}
-                      </span>
-                      <span style={{ fontSize: '13px', color: '#0f172a', fontWeight: '600', overflowWrap: 'anywhere' }}>{item.title}</span>
-                    </div>
-                    {(item.airTempC !== undefined || item.snowTempC !== undefined) && (
-                      <div style={{ fontSize: '11px', color: '#64748b' }}>
-                        {item.airTempC !== undefined ? `Luft ${item.airTempC}°C` : ''}{item.airTempC !== undefined && item.snowTempC !== undefined ? ' / ' : ''}{item.snowTempC !== undefined ? `Snø ${item.snowTempC}°C` : ''}
-                      </div>
-                    )}
-                  </button>
-                ))}
+                {combinedHistoryEntries.map((item) => {
+                  const isRawLog = item.sourceKind === "log" && item.rawEntry;
+                  const protectedRow = isRawLog ? isProtectedEntry(item.rawEntry) : false;
+                  const stravaRow = isRawLog ? isStravaSourceEntry(item.rawEntry) : false;
+                  const expRow = isRawLog ? isExperienceEntry(item.rawEntry) : false;
+                  const editableRow = isRawLog ? isEditableLogEntry(item.rawEntry) : (item.sourceKind === "grind");
+                  const isConfirmingDelete = confirmDeleteLogKey === item.entryKey;
+
+                  return (
+                    <article
+                      key={item.entryKey}
+                      style={{ textAlign: 'left', width: '100%', boxSizing: 'border-box', background: '#ffffff', border: expRow ? '1px solid #99f6e4' : '1px solid #e2e8f0', borderRadius: '14px', padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: '7px' }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => { setSelectedSkiId(item.skiId); setView("detail"); }}
+                        style={{ textAlign: 'left', width: '100%', background: 'transparent', border: 'none', padding: 0, cursor: 'pointer', display: 'flex', flexDirection: 'column', gap: '5px' }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                          <span style={{ fontSize: '12px', fontWeight: '800', color: '#0c2941' }}>{item.skiLabel}</span>
+                          <span style={{ fontSize: '11px', color: '#64748b', fontWeight: '600' }}>{item.date}</span>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                          <span style={{ fontSize: '11px', fontWeight: '800', background: expRow ? '#f0fdfa' : (item.type === 'Slip' ? '#f1f5f9' : '#e0f2fe'), color: expRow ? '#0f766e' : (item.type === 'Slip' ? '#334155' : '#0369a1'), border: expRow ? '1px solid #99f6e4' : 'none', padding: '2px 7px', borderRadius: '6px' }}>
+                            {item.type}
+                          </span>
+                          {protectedRow && (
+                            <span style={{ fontSize: '10px', fontWeight: '700', color: '#475569', background: '#f1f5f9', border: '1px solid #cbd5e1', borderRadius: '6px', padding: '2px 6px', display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
+                              <Lock size={10} />
+                              <span>{stravaRow ? 'Strava-kilde' : 'System'}</span>
+                            </span>
+                          )}
+                          <span style={{ fontSize: '13px', color: '#0c2941', fontWeight: '600', overflowWrap: 'anywhere' }}>{item.title}</span>
+                        </div>
+                      </button>
+
+                      {isRawLog && expRow && (
+                        <>
+                          {item.rawEntry.location && (
+                            <div style={{ fontSize: '11px', color: '#64748b', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                              <MapPin size={11} />
+                              <span>{item.rawEntry.location}</span>
+                            </div>
+                          )}
+                          <RatingBadges ski={item.ski} ratings={item.rawEntry.ratings} />
+                          <ConditionChips entry={item.rawEntry} />
+                          {item.rawEntry.prep && (
+                            <div style={{ fontSize: '12px', color: '#475569' }}><strong>Prepp:</strong> {item.rawEntry.prep}</div>
+                          )}
+                        </>
+                      )}
+
+                      {!expRow && (item.airTempC !== undefined || item.snowTempC !== undefined) && (
+                        <div style={{ fontSize: '11px', color: '#64748b' }}>
+                          {item.airTempC !== undefined ? `Luft ${item.airTempC}°C` : ''}{item.airTempC !== undefined && item.snowTempC !== undefined ? ' / ' : ''}{item.snowTempC !== undefined ? `Snø ${item.snowTempC}°C` : ''}
+                        </div>
+                      )}
+
+                      {isConfirmingDelete ? (
+                        <InlineDeleteConfirm
+                          label="Vil du slette denne loggposten?"
+                          onConfirm={() => {
+                            if (item.sourceKind === "grind") {
+                              handleDeleteGrindEntry(item.skiId, item.grindIndex);
+                              setConfirmDeleteLogKey(null);
+                            } else {
+                              handleDeleteLogEntry(item.skiId, item.entryId);
+                            }
+                          }}
+                          onCancel={() => setConfirmDeleteLogKey(null)}
+                        />
+                      ) : (
+                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', paddingTop: '2px' }}>
+                          {editableRow && isRawLog && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (expRow) {
+                                  setExperienceModal({ skiId: item.skiId, ski: item.ski, entry: item.rawEntry, linkedTrip: null });
+                                } else {
+                                  setManualLogEditModal({ skiId: item.skiId, ski: item.ski, entry: item.rawEntry });
+                                }
+                              }}
+                              style={{ minHeight: '40px', background: '#f8fafc', border: '1px solid #cbd5e1', color: '#0c2941', borderRadius: '9px', padding: '6px 11px', fontSize: '12px', fontWeight: '700', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                            >
+                              <Pencil size={12} />
+                              <span>Rediger</span>
+                            </button>
+                          )}
+                          {editableRow && (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteLogKey(item.entryKey)}
+                              style={{ minHeight: '40px', background: '#ffffff', border: '1px solid #fecaca', color: '#b91c1c', borderRadius: '9px', padding: '6px 11px', fontSize: '12px', fontWeight: '700', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                            >
+                              <Trash2 size={12} />
+                              <span>Slett</span>
+                            </button>
+                          )}
+                          {(stravaRow || (isRawLog && item.type === 'Skidag / Notat')) && (
+                            <button
+                              type="button"
+                              onClick={() => setExperienceModal({
+                                skiId: item.skiId,
+                                ski: item.ski,
+                                entry: null,
+                                linkedTrip: {
+                                  logId: item.rawEntry.id || item.entryId,
+                                  stravaActivityId: item.rawEntry.stravaActivityId,
+                                  date: item.date,
+                                  title: item.title
+                                }
+                              })}
+                              style={{ minHeight: '40px', background: '#f0fdfa', border: '1px solid #99f6e4', color: '#0f766e', borderRadius: '9px', padding: '6px 11px', fontSize: '12px', fontWeight: '700', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                            >
+                              <Plus size={12} />
+                              <span>Legg til egen erfaring</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -7280,11 +7542,26 @@ export default function Home() {
               )}
             </div>
 
+            {/* ERFARINGSLOGG (FREMTREDENDE PÅ SKIKORTET) */}
+            {logActionFeedback && (
+              <div role="status" style={{ fontSize: '13px', fontWeight: '700', color: '#0f766e', background: '#f0fdfa', border: '1px solid #99f6e4', borderRadius: '12px', padding: '9px 12px' }}>
+                {logActionFeedback}
+              </div>
+            )}
+            <ExperienceLogSection
+              ski={activeSki}
+              onAddExperience={(linkedTrip) => setExperienceModal({ skiId: activeSki.id, ski: activeSki, entry: null, linkedTrip: linkedTrip || null })}
+              onEditExperience={(entry) => setExperienceModal({ skiId: activeSki.id, ski: activeSki, entry, linkedTrip: null })}
+              onDeleteExperience={(entryId) => handleDeleteLogEntry(activeSki.id, entryId)}
+              confirmDeleteId={confirmDeleteLogKey}
+              setConfirmDeleteId={setConfirmDeleteLogKey}
+            />
+
             {/* NOTATER */}
             <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '16px', padding: '16px' }}>
               <div style={{ fontSize: '12px', fontWeight: '800', color: '#0c2941', marginBottom: '6px', display: 'flex', alignItems: 'center', gap: '6px', textTransform: 'uppercase', letterSpacing: '0.03em' }}>
                 <FileText size={15} color="#0d9488" />
-                <span>Kommentar / notater</span>
+                <span>Faste notater om paret</span>
               </div>
               <p style={{ margin: 0, fontSize: '14px', color: '#334155', whiteSpace: 'pre-line', lineHeight: 1.5 }}>
                 {activeSki.notes || 'Ingen spesifikke notater registrert for dette paret ennå.'}
@@ -7364,12 +7641,15 @@ export default function Home() {
                       onClick={() => {
                         const code = grindCodeInput.trim();
                         if (!code) return;
-                        const entry = { date: grindDateInput || new Date().toISOString().split("T")[0], code, note: grindNoteInput.trim() };
+                        const logId = makeUuid();
+                        const date = grindDateInput || getOsloTodayIso();
+                        const note = grindNoteInput.trim();
+                        const entry = { date, code, note, logId };
                         const updated = skis.map(s => s.id === activeSki.id ? {
                           ...s,
                           grind: code,
                           grindHistory: [entry, ...(Array.isArray(s.grindHistory) ? s.grindHistory : [])],
-                          maintenanceLog: [{ date: entry.date, title: `${code}${entry.note ? ' – ' + entry.note : ''}`, type: "Slip" }, ...(s.maintenanceLog || [])]
+                          maintenanceLog: [{ id: logId, date, title: `${code}${note ? ' – ' + note : ''}`, type: "Slip", source: "manual", grindCode: code, ...(note ? { grindNote: note } : {}), createdAt: new Date().toISOString() }, ...(s.maintenanceLog || [])]
                         } : s);
                         persistSkis(updated);
                         setGrindCodeInput("");
@@ -7385,22 +7665,41 @@ export default function Home() {
                     {(Array.isArray(activeSki.grindHistory) ? activeSki.grindHistory : []).length === 0 ? (
                       <div style={{ fontSize: '12px', color: '#64748b' }}>Ingen datert sliphistorikk ennå.</div>
                     ) : (activeSki.grindHistory || []).map((g, i) => (
-                      <div key={i} style={{ background: '#f8fafc', padding: '8px 12px', borderRadius: '8px', fontSize: '13px', display: 'flex', justifyContent: 'space-between', gap: '10px' }}>
-                        <span><strong>{g.code}</strong>{g.note ? ` – ${g.note}` : ''}</span>
-                        <span style={{ color: '#64748b', flexShrink: 0 }}>{g.date}</span>
+                      <div key={g.logId || `${g.date}-${g.code}-${i}`} style={{ background: '#f8fafc', padding: '8px 12px', borderRadius: '8px', fontSize: '13px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                          <span><strong>{g.code}</strong>{g.note ? ` – ${g.note}` : ''}</span>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                            <span style={{ color: '#64748b', flexShrink: 0 }}>{g.date}</span>
+                            <button
+                              type="button"
+                              aria-label="Slett slip"
+                              onClick={() => setConfirmDeleteGrindIdx(i)}
+                              style={{ minHeight: '36px', minWidth: '36px', background: '#fff', border: '1px solid #fecaca', color: '#b91c1c', borderRadius: '8px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer' }}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        </div>
+                        {confirmDeleteGrindIdx === i && (
+                          <InlineDeleteConfirm
+                            label="Slett denne slipposten (og koblet loggpost)?"
+                            onConfirm={() => handleDeleteGrindEntry(activeSki.id, i)}
+                            onCancel={() => setConfirmDeleteGrindIdx(null)}
+                          />
+                        )}
                       </div>
                     ))}
                   </div>
                 </div>
 
-                {/* PREPP & LOGG */}
+                {/* PREPP & TEKNISK LOGG */}
                 <div style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: '18px', padding: '18px' }}>
                   <h4 style={{ margin: '0 0 10px 0', fontSize: '15px', fontWeight: '800', color: '#0c2941', display: 'flex', alignItems: 'center', gap: '6px' }}>
                     <Wrench size={16} color="#0d9488" />
-                    <span>Glider/feste, håndstruktur & erfaring</span>
+                    <span>Glider/feste, håndstruktur & turlogg</span>
                   </h4>
                   <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginBottom: '10px' }}>
-                    {["Glider / Feste", "Håndstruktur", "Erfaring per tur"].map(t => (
+                    {["Glider / Feste", "Håndstruktur"].map(t => (
                       <button
                         key={t}
                         type="button"
@@ -7416,7 +7715,7 @@ export default function Home() {
                     <input
                       type="text"
                       list="catalog-prepp-log-list"
-                      placeholder={logEntryType === "Håndstruktur" ? "F.eks. Swix T401 1mm rett" : logEntryType === "Erfaring per tur" ? "F.eks. God glid i løs nysnø" : "F.eks. Swix VP45 + Marathon"}
+                      placeholder={logEntryType === "Håndstruktur" ? "F.eks. Swix T401 1mm rett" : "F.eks. Swix VP45 + Marathon"}
                       value={logEntryText}
                       onChange={(e) => { setLogEntryText(e.target.value); setLogPreppSearch(e.target.value); }}
                       style={{ flex: 1, minWidth: '180px', minHeight: '44px', padding: '10px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '13px' }}
@@ -7438,9 +7737,12 @@ export default function Home() {
                         const air = parseOptionalNumber(logAirTemp);
                         const snow = parseOptionalNumber(logSnowTemp);
                         const newEntry = {
-                          date: new Date().toISOString().split("T")[0],
+                          id: makeUuid(),
+                          date: getOsloTodayIso(),
                           title: logEntryText.trim(),
-                          type: logEntryType,
+                          type: logEntryType === "Håndstruktur" ? "Håndstruktur" : "Glider / Feste",
+                          source: "manual",
+                          createdAt: new Date().toISOString(),
                           ...(air !== null && !Number.isNaN(air) ? { airTempC: air } : {}),
                           ...(snow !== null && !Number.isNaN(snow) ? { snowTempC: snow } : {})
                         };
@@ -7470,20 +7772,83 @@ export default function Home() {
                     );
                   })()}
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                    {(activeSki.maintenanceLog || []).map((l, i) => (
-                      <div key={i} style={{ background: '#f8fafc', padding: '8px 12px', borderRadius: '8px', fontSize: '13px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                        <span>
-                          {l.type && <span style={{ fontSize: '10px', fontWeight: '700', background: '#f0fdfa', color: '#0f766e', border: '1px solid #99f6e4', padding: '2px 6px', borderRadius: '5px', marginRight: '6px' }}>{l.type}</span>}
-                          <span style={{ fontWeight: '600', color: '#0c2941' }}>{l.title}</span>
-                          {(l.airTempC !== undefined || l.snowTempC !== undefined) && (
-                            <span style={{ fontSize: '11px', color: '#64748b', marginLeft: '6px' }}>
-                              {l.airTempC !== undefined ? `Luft ${l.airTempC}°C` : ''}{l.airTempC !== undefined && l.snowTempC !== undefined ? ' / ' : ''}{l.snowTempC !== undefined ? `Snø ${l.snowTempC}°C` : ''}
+                    {decorateLogEntriesWithIds(activeSki).filter(l => !l._isExperience).length === 0 ? (
+                      <div style={{ fontSize: '12px', color: '#64748b' }}>Ingen prepp- eller turposter ennå. Erfaringer vises i Erfaringslogg over.</div>
+                    ) : decorateLogEntriesWithIds(activeSki).filter(l => !l._isExperience).map((l) => {
+                      const delKey = `detail:${l._entryId}`;
+                      return (
+                        <div key={l._entryId} style={{ background: '#f8fafc', padding: '9px 12px', borderRadius: '10px', fontSize: '13px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                            <span style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', overflowWrap: 'anywhere' }}>
+                              {l.type && <span style={{ fontSize: '10px', fontWeight: '700', background: '#f0fdfa', color: '#0f766e', border: '1px solid #99f6e4', padding: '2px 6px', borderRadius: '5px' }}>{l.type}</span>}
+                              {l._isProtected && (
+                                <span style={{ fontSize: '10px', fontWeight: '700', background: '#f1f5f9', color: '#475569', border: '1px solid #cbd5e1', padding: '2px 6px', borderRadius: '5px', display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
+                                  <Lock size={10} />
+                                  <span>{l._isStrava ? 'Strava-kilde' : 'System'}</span>
+                                </span>
+                              )}
+                              <span style={{ fontWeight: '600', color: '#0c2941' }}>{l.title}</span>
+                              {(l.airTempC !== undefined || l.snowTempC !== undefined) && (
+                                <span style={{ fontSize: '11px', color: '#64748b' }}>
+                                  {l.airTempC !== undefined ? `Luft ${l.airTempC}°C` : ''}{l.airTempC !== undefined && l.snowTempC !== undefined ? ' / ' : ''}{l.snowTempC !== undefined ? `Snø ${l.snowTempC}°C` : ''}
+                                </span>
+                              )}
                             </span>
+                            <span style={{ color: '#64748b', flexShrink: 0, fontSize: '12px' }}>{l.date}</span>
+                          </div>
+                          {confirmDeleteLogKey === delKey ? (
+                            <InlineDeleteConfirm
+                              label="Vil du slette denne loggposten?"
+                              onConfirm={() => handleDeleteLogEntry(activeSki.id, l._entryId)}
+                              onCancel={() => setConfirmDeleteLogKey(null)}
+                            />
+                          ) : (
+                            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                              {l._isEditable && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => setManualLogEditModal({ skiId: activeSki.id, ski: activeSki, entry: l })}
+                                    style={{ minHeight: '36px', background: '#fff', border: '1px solid #cbd5e1', color: '#0c2941', borderRadius: '8px', padding: '4px 10px', fontSize: '12px', fontWeight: '700', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                                  >
+                                    <Pencil size={12} />
+                                    <span>Rediger</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteLogKey(delKey)}
+                                    style={{ minHeight: '36px', background: '#fff', border: '1px solid #fecaca', color: '#b91c1c', borderRadius: '8px', padding: '4px 10px', fontSize: '12px', fontWeight: '700', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                                  >
+                                    <Trash2 size={12} />
+                                    <span>Slett</span>
+                                  </button>
+                                </>
+                              )}
+                              {l._isStrava && (
+                                <button
+                                  type="button"
+                                  onClick={() => setExperienceModal({
+                                    skiId: activeSki.id,
+                                    ski: activeSki,
+                                    entry: null,
+                                    linkedTrip: {
+                                      logId: l.id || l._entryId,
+                                      stravaActivityId: l.stravaActivityId,
+                                      date: l.date,
+                                      title: l.title
+                                    }
+                                  })}
+                                  style={{ minHeight: '36px', background: '#f0fdfa', border: '1px solid #99f6e4', color: '#0f766e', borderRadius: '8px', padding: '4px 10px', fontSize: '12px', fontWeight: '700', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                                >
+                                  <Plus size={12} />
+                                  <span>Legg til egen erfaring</span>
+                                </button>
+                              )}
+                            </div>
                           )}
-                        </span>
-                        <span style={{ color: '#64748b', flexShrink: 0 }}>{l.date}</span>
-                      </div>
-                    ))}
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               </>
@@ -7533,9 +7898,9 @@ export default function Home() {
                   <button
                     type="button"
                     onClick={() => {
-                      const entryDate = alpineLogDate || new Date().toISOString().split("T")[0];
+                      const entryDate = alpineLogDate || getOsloTodayIso();
                       const title = alpineLogNote.trim() || alpineLogType;
-                      const newEntry = { date: entryDate, title, type: alpineLogType };
+                      const newEntry = { id: makeUuid(), date: entryDate, title, type: alpineLogType, source: "manual", createdAt: new Date().toISOString() };
                       const isSkiDay = alpineLogType === 'Skidag / Notat';
                       const updated = skis.map(s => s.id === activeSki.id ? {
                         ...s,
@@ -7552,17 +7917,78 @@ export default function Home() {
                   </button>
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                  {(activeSki.maintenanceLog || []).length === 0 ? (
+                  {decorateLogEntriesWithIds(activeSki).filter(l => !l._isExperience).length === 0 ? (
                     <div style={{ fontSize: '12px', color: '#64748b' }}>Ingen kantarbeid, slip eller gliding loggført ennå.</div>
-                  ) : (activeSki.maintenanceLog || []).map((l, i) => (
-                    <div key={i} style={{ background: '#f8fafc', padding: '9px 12px', borderRadius: '8px', fontSize: '13px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                      <span>
-                        {l.type && <span style={{ fontSize: '10px', fontWeight: '700', background: '#f0fdfa', color: '#0f766e', border: '1px solid #99f6e4', padding: '2px 6px', borderRadius: '5px', marginRight: '6px' }}>{l.type}</span>}
-                        <span style={{ fontWeight: '600', color: '#0c2941' }}>{l.title}</span>
-                      </span>
-                      <span style={{ color: '#64748b', flexShrink: 0 }}>{l.date}</span>
-                    </div>
-                  ))}
+                  ) : decorateLogEntriesWithIds(activeSki).filter(l => !l._isExperience).map((l) => {
+                    const delKey = `detail:${l._entryId}`;
+                    return (
+                      <div key={l._entryId} style={{ background: '#f8fafc', padding: '9px 12px', borderRadius: '10px', fontSize: '13px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                          <span style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', overflowWrap: 'anywhere' }}>
+                            {l.type && <span style={{ fontSize: '10px', fontWeight: '700', background: '#f0fdfa', color: '#0f766e', border: '1px solid #99f6e4', padding: '2px 6px', borderRadius: '5px' }}>{l.type}</span>}
+                            {l._isProtected && (
+                              <span style={{ fontSize: '10px', fontWeight: '700', background: '#f1f5f9', color: '#475569', border: '1px solid #cbd5e1', padding: '2px 6px', borderRadius: '5px', display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
+                                <Lock size={10} />
+                                <span>{l._isStrava ? 'Strava-kilde' : 'System'}</span>
+                              </span>
+                            )}
+                            <span style={{ fontWeight: '600', color: '#0c2941' }}>{l.title}</span>
+                          </span>
+                          <span style={{ color: '#64748b', flexShrink: 0, fontSize: '12px' }}>{l.date}</span>
+                        </div>
+                        {confirmDeleteLogKey === delKey ? (
+                          <InlineDeleteConfirm
+                            label="Vil du slette denne loggposten?"
+                            onConfirm={() => handleDeleteLogEntry(activeSki.id, l._entryId)}
+                            onCancel={() => setConfirmDeleteLogKey(null)}
+                          />
+                        ) : (
+                          <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                            {l._isEditable && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => setManualLogEditModal({ skiId: activeSki.id, ski: activeSki, entry: l })}
+                                  style={{ minHeight: '36px', background: '#fff', border: '1px solid #cbd5e1', color: '#0c2941', borderRadius: '8px', padding: '4px 10px', fontSize: '12px', fontWeight: '700', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                                >
+                                  <Pencil size={12} />
+                                  <span>Rediger</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteLogKey(delKey)}
+                                  style={{ minHeight: '36px', background: '#fff', border: '1px solid #fecaca', color: '#b91c1c', borderRadius: '8px', padding: '4px 10px', fontSize: '12px', fontWeight: '700', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                                >
+                                  <Trash2 size={12} />
+                                  <span>Slett</span>
+                                </button>
+                              </>
+                            )}
+                            {(l._isStrava || l.type === 'Skidag / Notat') && (
+                              <button
+                                type="button"
+                                onClick={() => setExperienceModal({
+                                  skiId: activeSki.id,
+                                  ski: activeSki,
+                                  entry: null,
+                                  linkedTrip: {
+                                    logId: l.id || l._entryId,
+                                    stravaActivityId: l.stravaActivityId,
+                                    date: l.date,
+                                    title: l.title
+                                  }
+                                })}
+                                style={{ minHeight: '36px', background: '#f0fdfa', border: '1px solid #99f6e4', color: '#0f766e', borderRadius: '8px', padding: '4px 10px', fontSize: '12px', fontWeight: '700', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                              >
+                                <Plus size={12} />
+                                <span>Legg til egen erfaring</span>
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -8385,6 +8811,26 @@ export default function Home() {
           isCloudMode={isCloudMode}
           pagePath={typeof window !== 'undefined' ? sanitizePagePath(window.location.pathname) : '/'}
         />
+
+        {experienceModal?.ski && (
+          <ExperienceFormModal
+            ski={experienceModal.ski}
+            initialEntry={experienceModal.entry}
+            linkedTrip={experienceModal.linkedTrip}
+            todayConditions={buildTodayConditionsForSki(experienceModal.ski)}
+            onSave={handleSaveExperienceEntry}
+            onClose={() => setExperienceModal(null)}
+          />
+        )}
+
+        {manualLogEditModal?.ski && manualLogEditModal?.entry && (
+          <ManualLogEditModal
+            ski={manualLogEditModal.ski}
+            entry={manualLogEditModal.entry}
+            onSave={handleSaveManualLogEdit}
+            onClose={() => setManualLogEditModal(null)}
+          />
+        )}
 
       </div>
     </div>
