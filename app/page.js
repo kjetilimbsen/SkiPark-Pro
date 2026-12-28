@@ -123,6 +123,15 @@ import { evaluateSkiExperience } from '../lib/experienceRecommendations';
 import ExperienceInsightCard from '../components/ExperienceInsightCard';
 import SkiAdvisorModal from '../components/SkiAdvisorModal';
 import {
+  buildTodaySelectionStorageKey,
+  readStoredTodaySkiChoice,
+  writeStoredTodaySkiChoice,
+  clearStoredTodaySkiChoice,
+  formatSkiDisplayName,
+  resolveTodayActiveSki,
+  buildTodayWaxAdvice
+} from '../lib/todaySelection';
+import {
   SkiIcon,
   GrindIcon,
   WaxIcon,
@@ -1552,14 +1561,30 @@ function TrackStats({ski}) {
   const prep = log.filter(x=>x.date && ['Glider / Feste','Håndstruktur','Slip'].includes(x.type)).map(x=>String(x.date)).sort().pop();
   return <p style={{fontSize:13,margin:'8px 0'}}>Loggede skidager: {days.size} · Siste prepp: {prep || 'Ikke registrert'}</p>;
 }
-function MountainToday({ pairs, discipline, open, register, temp, humidity, snowType, activeMemberId, surface: controlledSurface, onSurfaceChange }) {
+function MountainToday({
+  pairs,
+  discipline,
+  open,
+  register,
+  temp,
+  humidity,
+  snowType,
+  activeMemberId,
+  surface: controlledSurface,
+  onSurfaceChange,
+  isWeatherReady = false,
+  storedSkiId = null,
+  onSelectSki = null,
+  onResetSki = null,
+  todayIso = null
+}) {
   const [localSurface, setLocalSurface] = useState('');
   const surface = controlledSurface !== undefined ? controlledSurface : localSurface;
   const setSurface = (val) => {
     setLocalSurface(val);
     if (onSurfaceChange) onSurfaceChange(val);
   };
-  const date = getOsloTodayIso();
+  const date = todayIso || getOsloTodayIso();
   const button = {minHeight:44, borderRadius:12, border:'1px solid #cbd5e1', fontWeight:700, background:'white', color:'#0c2941', padding:'8px 10px', cursor:'pointer'};
   const card = {padding:16, background:'white', borderRadius:18, border:'1px solid #dbe5eb', display:'grid', gap:12, minWidth:0, overflowWrap:'anywhere'};
   const conds = {
@@ -1573,7 +1598,7 @@ function MountainToday({ pairs, discipline, open, register, temp, humidity, snow
     const category = surface==='Løst' ? /freeride/i : surface==='Preparert' ? /^(SL|GS|allmountain)$/i : surface==='Hardt' ? /^(SL|GS)$/i : null;
     const fit = category?.test(s.alpineCategory || '');
     const baseScore = match ? 2 : fit ? 1 : 0;
-    const reason = match ? 'Matcher registrert underlag' : 'Basert på kategori ' + s.alpineCategory;
+    const reason = match ? 'Matcher registrert underlag' : 'Basert på kategori ' + (s.alpineCategory || discipline);
     const experienceInsight = evaluateSkiExperience(s, conds, {
       baseScore,
       todayIso: date,
@@ -1592,24 +1617,98 @@ function MountainToday({ pairs, discipline, open, register, temp, humidity, snow
     if (Math.abs(b.score - a.score) > 0.001) return b.score - a.score;
     return a.origIdx - b.origIdx;
   });
-  return <>
 
+  const recommendedEntry = ranked[0] || null;
+  const resolved = resolveTodayActiveSki({
+    rankedSkis: ranked.map((r) => r.s),
+    recommendedSki: recommendedEntry?.s || null,
+    storedSkiId
+  });
+  const selectedSki = resolved.activeSki;
+  const isManual = resolved.isManualSelection;
+  const mountainWax = buildTodayWaxAdvice(selectedSki, {
+    temp,
+    humidity,
+    snowType,
+    surface,
+    isWeatherReady,
+    todayIso: date
+  });
+
+  return <>
     <section style={card}>
       <strong>Underlag i dag</strong>
       <div style={{display:'grid',gridTemplateColumns:'repeat(2, minmax(0,1fr))',gap:6}}>{['Preparert','Hardt','Isete','Løst'].map(x=><button key={x} type="button" aria-pressed={surface===x} style={{...button,background:surface===x?'#0c2941':'white',color:surface===x?'white':'#0c2941'}} onClick={()=>setSurface(surface===x?'':x)}>{x}</button>)}</div>
-      {Number.isFinite(temp) && <div style={{fontSize:14}}><b>Glider · </b>{getWaxAdvice(temp, null, 'Skate').glide.split('.')[0]}</div>}
+      {isManual && onResetSki && (
+        <button type="button" onClick={onResetSki} style={{...button,background:'#f0f9ff',borderColor:'#bae6fd',color:'#0369a1',fontSize:13}}>
+          Bruk anbefalt par ({formatSkiDisplayName(resolved.recommendedSki)})
+        </button>
+      )}
     </section>
-    {ranked.map(({s,score,reason,experienceInsight})=>{
+
+    {selectedSki && (
+      <section key={mountainWax.selectionStamp} style={{...card,border:'1.5px solid #bae6fd'}}>
+        <strong style={{fontSize:15,color:'#0c2941'}}>{mountainWax.title}</strong>
+        {mountainWax.hasWeather && mountainWax.glideSection && (
+          <div style={{background:'#eff6ff',border:'1px solid #bfdbfe',borderRadius:12,padding:12}}>
+            <div style={{fontSize:11,fontWeight:800,color:'#1e40af',marginBottom:4}}>{mountainWax.glideSection.label}</div>
+            <div style={{fontSize:14,fontWeight:700,color:'#0f172a'}}>{mountainWax.glideSection.text}</div>
+          </div>
+        )}
+        {mountainWax.pairNotes.length > 0 && (
+          <div style={{fontSize:12,color:'#334155',display:'grid',gap:3}}>
+            {mountainWax.pairNotes.map((note, idx) => <div key={idx}>{note}</div>)}
+          </div>
+        )}
+        {mountainWax.missingBasis.length > 0 && (
+          <div style={{fontSize:12,color:'#475569',background:'#f8fafc',border:'1px solid #e2e8f0',borderRadius:10,padding:'8px 10px',display:'grid',gap:2}}>
+            <strong style={{fontSize:11,color:'#64748b'}}>Manglende grunnlag</strong>
+            {mountainWax.missingBasis.map((msg, idx) => <div key={idx}>{msg}</div>)}
+          </div>
+        )}
+      </section>
+    )}
+
+    {ranked.length === 0 ? (
+      <section style={card}>
+        <div style={{fontSize:14,color:'#475569'}}>Ingen tilgjengelige par i {discipline.toLowerCase()}.</div>
+      </section>
+    ) : ranked.map(({s,score,reason,experienceInsight}, idx)=>{
+      const isBest = idx === 0 && pairs.length > 1;
+      const isSelected = selectedSki?.id === s.id;
       const logs=(s.maintenanceLog || []).filter(x=>x.date && x.date<=date).sort((a,b)=>b.date.localeCompare(a.date));
       const days=new Set(logs.filter(x=>x.type==='Skidag / Notat').map(x=>x.date));
       const prep=logs.find(x=>['Gliding','Kantarbeid','Slip'].includes(x.type));
       const since=type=>{const last=logs.find(x=>x.type===type); return last ? [...days].filter(d=>d>last.date).length : 'Ukjent'};
-      return <article key={s.id} style={card}>
-        {pairs.length>1 && score>0 && score===ranked[0].score && <strong style={{fontSize:13,color:'#0f766e'}}>Forslag · {reason}{experienceInsight.matchCount > 0 ? ' + erfaring' : ''}</strong>}
+      return <article key={s.id} style={{...card,border:isSelected?'2px solid #0d9488':'1px solid #dbe5eb',background:isSelected?'#f0fdfa':'white'}}>
+        <div style={{display:'flex',flexWrap:'wrap',gap:6,alignItems:'center'}}>
+          {isSelected && (
+            <span style={{display:'inline-flex',alignItems:'center',gap:4,background:'#0d9488',color:'white',padding:'3px 9px',borderRadius:8,fontSize:11,fontWeight:800}}>
+              <Check size={12} />
+              <span>Valgt i dag</span>
+            </span>
+          )}
+          {isBest && (
+            <span style={{display:'inline-flex',alignItems:'center',gap:4,background:'#e0f2fe',color:'#0c2941',border:'1px solid #bae6fd',padding:'3px 9px',borderRadius:8,fontSize:11,fontWeight:800}}>
+              <span>Best treff</span>
+            </span>
+          )}
+        </div>
+        {isBest && score>0 && <div style={{fontSize:12,fontWeight:700,color:'#0f766e'}}>{reason}{experienceInsight.matchCount > 0 ? ' + erfaring' : ''}</div>}
         <div><small>{discipline} · {s.skiNumber}</small><h3 style={{margin:'4px 0'}}>{s.brand} {s.model}</h3>{s.nickname && <div style={{fontSize:12,fontWeight:700,color:'#0f766e'}}>«{s.nickname}»</div>}</div>
         <ExperienceInsightCard insight={experienceInsight} ski={s} variant="light" />
         <div style={{fontSize:14}}>Siste prepp · {prep ? prep.type+' '+prep.date : 'Ikke registrert'}</div>
         <div style={{display:'grid',gap:6,background:'#f1f5f9',padding:12,borderRadius:12,fontSize:13}}><b>{s.skiDays || 0} skidager</b>{['Gliding','Kantarbeid'].map(type=><div key={type}>Loggede dager siden {type.toLowerCase()} · {since(type)}</div>)}</div>
+        {pairs.length > 1 && !isSelected && onSelectSki && (
+          <button type="button" style={{...button,background:'#f0f9ff',borderColor:'#bae6fd',color:'#0369a1'}} onClick={() => onSelectSki(s.id)}>
+            Velg dette paret
+          </button>
+        )}
+        {pairs.length > 1 && !isSelected && isBest && onResetSki && (
+          <button type="button" style={{...button,background:'white',borderColor:'#0d9488',color:'#0f766e'}} onClick={onResetSki}>
+            Bruk anbefalt par
+          </button>
+        )}
         <button type="button" disabled={days.has(date)} style={{...button,background:days.has(date)?'#e0f2f1':'#0c2941',color:days.has(date)?'#115e59':'white'}} onClick={()=>register(s.id,date)}>{days.has(date)?'Skidag registrert i dag':'Registrer dagens skidag'}</button>
         <button type="button" style={button} onClick={()=>open(s.id)}>Se skikort</button>
       </article>;
@@ -1778,6 +1877,21 @@ export default function Home() {
   const [todayTrack, setTodayTrack] = useState("");
   const [todayMountainSurface, setTodayMountainSurface] = useState("");
   const [todayPrefs,setTodayPrefs]=useState({});
+  const [todayOsloIso, setTodayOsloIso] = useState(() => getOsloTodayIso());
+  const [todaySkiChoices, setTodaySkiChoices] = useState({});
+
+  useEffect(() => {
+    const syncDay = () => {
+      const current = getOsloTodayIso();
+      setTodayOsloIso((prev) => (prev === current ? prev : current));
+    };
+    const timer = setInterval(syncDay, 30000);
+    document.addEventListener('visibilitychange', syncDay);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', syncDay);
+    };
+  }, []);
 
   // Yr Steder
   const [spots, setSpots] = useState(DEFAULT_SPOTS);
@@ -4378,13 +4492,97 @@ export default function Home() {
   const bestSkateSki = isWeatherReady
     ? memberCrossCountrySkis.filter(s => s.type === "Skate").sort((a, b) => (b.matchScore ?? 0) - (a.matchScore ?? 0))[0]
     : null;
-  const waxAdvice = getWaxAdvice(isWeatherReady ? weatherData?.temp : null, isWeatherReady ? weatherData?.humidity : null, bestSki?.type || "Klassisk");
-  if(isWeatherReady && todaySnowType){
-    const structure={vat:'Våt snø · prøv grovere struktur for drenering.',is:'Skare · velg en slitesterk glider.',nysno:'Nysnø · prøv fin struktur dersom snøen er tørr.',omdannet:'Omdannet snø · vurder grovere struktur ved fuktighet.',finkornet:'Finkornet tørr snø · prøv fin struktur.'}[todaySnowType];
-    if(structure) waxAdvice.glide=waxAdvice.glide.split(/ \+ |\. (?=Fin|Grov|0|1)/)[0]+' · '+structure;
-    if(bestSki?.type==='Klassisk' && todaySnowType==='is')waxAdvice.kick='Is og skare · prøv et tynt lag isklister tilpasset temperaturen.';
-    if(bestSki?.type==='Klassisk' && todaySnowType==='vat')waxAdvice.kick='Våt snø · prøv våtklister ved grove korn. Test festet først.';
-  }
+  const getStoredTodaySkiId = (discipline) => {
+    const discKey = discipline || 'langrenn';
+    const storageKey = buildTodaySelectionStorageKey({
+      userId: user?.id || 'demo',
+      memberId: activeMemberId,
+      discipline: discKey
+    });
+    const mem = todaySkiChoices[storageKey];
+    if (mem !== undefined) {
+      if (!mem) return null;
+      return mem.date === todayOsloIso ? mem.skiId : null;
+    }
+    if (typeof window === 'undefined') return null;
+    const read = readStoredTodaySkiChoice(window.localStorage, {
+      userId: user?.id || 'demo',
+      memberId: activeMemberId,
+      discipline: discKey,
+      todayIso: todayOsloIso
+    });
+    return read.skiId;
+  };
+
+  const selectTodaySki = (discipline, skiId) => {
+    const discKey = discipline || 'langrenn';
+    const storageKey = buildTodaySelectionStorageKey({
+      userId: user?.id || 'demo',
+      memberId: activeMemberId,
+      discipline: discKey
+    });
+    setTodaySkiChoices((prev) => ({
+      ...prev,
+      [storageKey]: { date: todayOsloIso, skiId }
+    }));
+    if (typeof window !== 'undefined') {
+      writeStoredTodaySkiChoice(window.localStorage, {
+        userId: user?.id || 'demo',
+        memberId: activeMemberId,
+        discipline: discKey,
+        todayIso: todayOsloIso,
+        skiId
+      });
+    }
+  };
+
+  const resetTodaySkiChoice = (discipline) => {
+    const discKey = discipline || 'langrenn';
+    const storageKey = buildTodaySelectionStorageKey({
+      userId: user?.id || 'demo',
+      memberId: activeMemberId,
+      discipline: discKey
+    });
+    setTodaySkiChoices((prev) => ({
+      ...prev,
+      [storageKey]: null
+    }));
+    if (typeof window !== 'undefined') {
+      clearStoredTodaySkiChoice(window.localStorage, {
+        userId: user?.id || 'demo',
+        memberId: activeMemberId,
+        discipline: discKey
+      });
+    }
+  };
+
+  const rawStoredXcSkiId = getStoredTodaySkiId('langrenn');
+  const validXcStoredSkiId = rawStoredXcSkiId && memberCrossCountrySkis.some((s) => s.id === rawStoredXcSkiId)
+    ? rawStoredXcSkiId
+    : null;
+  const resolvedTodayXc = resolveTodayActiveSki({
+    rankedSkis,
+    recommendedSki: bestSki,
+    storedSkiId: validXcStoredSkiId
+  });
+  const activeTodaySki = resolvedTodayXc.activeSki;
+  const isManualTodaySelection = resolvedTodayXc.isManualSelection;
+
+  const rawStoredMountainSkiId = dayDisc?.id && dayDisc.id !== 'langrenn'
+    ? getStoredTodaySkiId(dayDisc.id)
+    : null;
+  const validMountainStoredSkiId = rawStoredMountainSkiId && dayPairs.some((s) => s.id === rawStoredMountainSkiId)
+    ? rawStoredMountainSkiId
+    : null;
+
+  const todayWaxAdvice = buildTodayWaxAdvice(activeTodaySki, {
+    temp: isWeatherReady ? weatherData?.temp : null,
+    humidity: isWeatherReady ? weatherData?.humidity : null,
+    snowType: todaySnowType,
+    track: todayTrack,
+    isWeatherReady,
+    todayIso: todayOsloIso
+  });
 
   const filteredFaqs = FAQ_ITEMS.filter(item => {
     const matchesCat = faqCategory === "all" || item.category === faqCategory;
@@ -6527,7 +6725,7 @@ export default function Home() {
 
             {selectedSpot && <LocalSnow key={[selectedSpot.lat,selectedSpot.lon,dayDisc?.id].join(':')} spot={selectedSpot} tour={dayDisc?.id==='topptur'} xc={!mountain} current={todaySnowType} apply={setTodaySnowType}/>}
             {!selectedSpot&&dayDisc?.id==='topptur'&&<a href="https://www.varsom.no/snoskred/">Velg sted for skredvarsel eller åpne Varsom ↗</a>}
-            {mountain ? <MountainToday key={prefKey+dayDisc.id} pairs={dayPairs} discipline={getDisciplineLabel(dayDisc.id)} temp={isWeatherReady ? weatherData?.temp : null} humidity={isWeatherReady ? weatherData?.humidity : null} snowType={todaySnowType} activeMemberId={activeMemberId} surface={todayMountainSurface} onSurfaceChange={setTodayMountainSurface} open={id=>{setSelectedSkiId(id);setView('detail')}} register={(id,date)=>persistSkis(skis.map(s=>s.id!==id || (s.maintenanceLog||[]).some(x=>x.type==='Skidag / Notat' && x.date===date) ? s : {...s,skiDays:(Number(s.skiDays)||0)+1,maintenanceLog:[{id:makeUuid(),date,type:'Skidag / Notat',source:'manual',title:'Skidag',createdAt:new Date().toISOString()},...(s.maintenanceLog||[])]}))} /> : <>
+            {mountain ? <MountainToday key={prefKey+dayDisc.id} pairs={dayPairs} discipline={getDisciplineLabel(dayDisc.id)} temp={isWeatherReady ? weatherData?.temp : null} humidity={isWeatherReady ? weatherData?.humidity : null} snowType={todaySnowType} activeMemberId={activeMemberId} surface={todayMountainSurface} onSurfaceChange={setTodayMountainSurface} isWeatherReady={isWeatherReady} storedSkiId={validMountainStoredSkiId} onSelectSki={(id) => selectTodaySki(dayDisc.id, id)} onResetSki={() => resetTodaySkiChoice(dayDisc.id)} todayIso={todayOsloIso} open={id=>{setSelectedSkiId(id);setView('detail')}} register={(id,date)=>persistSkis(skis.map(s=>s.id!==id || (s.maintenanceLog||[]).some(x=>x.type==='Skidag / Notat' && x.date===date) ? s : {...s,skiDays:(Number(s.skiDays)||0)+1,maintenanceLog:[{id:makeUuid(),date,type:'Skidag / Notat',source:'manual',title:'Skidag',createdAt:new Date().toISOString()},...(s.maintenanceLog||[])]}))} /> : <>
             {/* STILART-FILTER */}
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '6px', background: '#f1f5f9', padding: '4px', borderRadius: '14px' }}>
               {[
@@ -6648,31 +6846,37 @@ export default function Home() {
                   )}
                 </div>
               </div>
-            ) : !hasMultipleCandidates && bestSki ? (
-              <div style={{ background: '#ffffff', borderRadius: '18px', padding: '18px', border: '1px solid #e2e8f0', boxShadow: '0 2px 8px rgba(15, 23, 42, 0.04)' }}>
-                <div style={{ fontSize: '12px', fontWeight: '700', color: '#64748b', marginBottom: '6px' }}>
-                  Ditt eneste par i valgt stilart
+            ) : !hasMultipleCandidates && activeTodaySki ? (
+              <div style={{ background: '#ffffff', borderRadius: '18px', padding: '18px', border: '1.5px solid #0d9488', boxShadow: '0 2px 8px rgba(15, 23, 42, 0.04)' }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center', marginBottom: '6px' }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#0d9488', color: '#ffffff', padding: '3px 9px', borderRadius: '8px', fontSize: '11px', fontWeight: '800' }}>
+                    <Check size={12} />
+                    <span>Valgt i dag</span>
+                  </span>
+                  <span style={{ fontSize: '12px', fontWeight: '700', color: '#64748b' }}>
+                    Ditt eneste par i valgt stilart
+                  </span>
                 </div>
                 <h2 style={{ margin: 0, fontSize: '21px', fontWeight: '900', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                  <span style={{ background: '#0f172a', color: '#38bdf8', padding: '2px 8px', borderRadius: '6px', fontSize: '13px' }}>{bestSki.skiNumber || '#01'}</span>
-                  <span>{bestSki.brand} {bestSki.model}</span>
+                  <span style={{ background: '#0f172a', color: '#38bdf8', padding: '2px 8px', borderRadius: '6px', fontSize: '13px' }}>{activeTodaySki.skiNumber || '#01'}</span>
+                  <span>{activeTodaySki.brand} {activeTodaySki.model}</span>
                 </h2>
-                {bestSki.nickname && (
+                {activeTodaySki.nickname && (
                   <div style={{ fontSize: '13px', fontWeight: '700', color: '#0f766e', marginTop: '4px' }}>
-                    «{bestSki.nickname}»
+                    «{activeTodaySki.nickname}»
                   </div>
                 )}
-                    <TrackStats ski={bestSki} />
+                <TrackStats ski={activeTodaySki} />
                 <div style={{ marginTop: '8px', fontSize: '13px', color: '#475569', display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
-                  <span>{bestSki.type}</span>
-                  <span>• {bestSki.lengthCm ? `${bestSki.lengthCm} cm` : 'Lengde ikke oppgitt'}</span>
-                  <span>• Slip: <strong style={{ color: '#0f172a' }}>{bestSki.grind || 'Ikke oppgitt'}</strong></span>
+                  <span>{activeTodaySki.type}</span>
+                  <span>• {activeTodaySki.lengthCm ? `${activeTodaySki.lengthCm} cm` : 'Lengde ikke oppgitt'}</span>
+                  <span>• Slip: <strong style={{ color: '#0f172a' }}>{activeTodaySki.grind || 'Ikke oppgitt'}</strong></span>
                 </div>
-                <ExperienceInsightCard insight={bestSki.experienceInsight} ski={bestSki} variant="light" />
+                <ExperienceInsightCard insight={activeTodaySki.experienceInsight} ski={activeTodaySki} variant="light" />
                 <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '14px' }}>
                   <button
                     type="button"
-                    onClick={() => { setSelectedSkiId(bestSki.id); setView("detail"); }}
+                    onClick={() => { setSelectedSkiId(activeTodaySki.id); setView("detail"); }}
                     style={{ flex: 1, minHeight: '44px', background: '#0284c7', color: '#ffffff', border: 'none', padding: '10px 16px', borderRadius: '12px', fontWeight: '800', fontSize: '14px', cursor: 'pointer' }}
                   >
                     Se detaljer & logg
@@ -6686,38 +6890,60 @@ export default function Home() {
                   </button>
                 </div>
               </div>
-            ) : bestSki ? (
+            ) : activeTodaySki ? (
               <div style={{ background: 'linear-gradient(135deg, #0c2941 0%, #103756 100%)', color: '#ffffff', borderRadius: '20px', padding: '18px', boxShadow: '0 10px 24px -10px rgba(12, 41, 65, 0.3)', border: '1px solid #0d9488' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px', flexWrap: 'wrap', marginBottom: '12px' }}>
                   <div style={{ minWidth: 0, flex: '1 1 200px' }}>
-                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', background: '#14b8a6', color: '#0c2941', padding: '4px 10px', borderRadius: '10px', fontSize: '11px', fontWeight: '800', marginBottom: '8px', textTransform: 'uppercase', letterSpacing: '0.03em' }}>
-                      <CheckCircle2 size={13} />
-                      <span>Anbefalt i dag</span>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center', marginBottom: '8px' }}>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', background: '#14b8a6', color: '#0c2941', padding: '4px 10px', borderRadius: '10px', fontSize: '11px', fontWeight: '800', textTransform: 'uppercase', letterSpacing: '0.03em' }}>
+                        <CheckCircle2 size={13} />
+                        <span>Valgt i dag</span>
+                      </div>
+                      {!isManualTodaySelection && (
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: 'rgba(255,255,255,0.14)', color: '#e0f2fe', border: '1px solid rgba(255,255,255,0.22)', padding: '4px 10px', borderRadius: '10px', fontSize: '11px', fontWeight: '800', textTransform: 'uppercase', letterSpacing: '0.03em' }}>
+                          <span>Best treff</span>
+                        </div>
+                      )}
                     </div>
                     <h2 style={{ margin: 0, fontSize: '21px', fontWeight: '900', letterSpacing: '-0.02em', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                      <span>{bestSki.brand} {bestSki.model}</span>
-                      <span style={{ fontSize: '13px', color: '#94a3b8', fontWeight: '700' }}>{bestSki.skiNumber}</span>
+                      <span>{activeTodaySki.brand} {activeTodaySki.model}</span>
+                      <span style={{ fontSize: '13px', color: '#94a3b8', fontWeight: '700' }}>{activeTodaySki.skiNumber}</span>
                     </h2>
-                    {bestSki.nickname && (
+                    {activeTodaySki.nickname && (
                       <div style={{ fontSize: '13px', fontWeight: '700', color: '#5eead4', marginTop: '4px' }}>
-                        «{bestSki.nickname}»
+                        «{activeTodaySki.nickname}»
                       </div>
                     )}
-                    <TrackStats ski={bestSki} />
+                    <TrackStats ski={activeTodaySki} />
                     <div style={{ marginTop: '6px', fontSize: '12px', color: '#cbd5e1', display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
-                      <span>{bestSki.type}</span>
-                      <span>• {bestSki.lengthCm ? `${bestSki.lengthCm} cm` : 'Lengde ikke oppgitt'}</span>
-                      <span>• Slip: <strong style={{ color: '#ffffff' }}>{bestSki.grind || 'Ikke oppgitt'}</strong></span>
+                      <span>{activeTodaySki.type}</span>
+                      <span>• {activeTodaySki.lengthCm ? `${activeTodaySki.lengthCm} cm` : 'Lengde ikke oppgitt'}</span>
+                      <span>• Slip: <strong style={{ color: '#ffffff' }}>{activeTodaySki.grind || 'Ikke oppgitt'}</strong></span>
                     </div>
                   </div>
 
                   <div style={{ textAlign: 'center', background: 'rgba(255, 255, 255, 0.08)', padding: '10px 14px', borderRadius: '14px', border: '1px solid rgba(255, 255, 255, 0.14)', minWidth: '88px' }}>
                     <div style={{ fontSize: '10px', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#94a3b8', fontWeight: '800' }}>Match</div>
-                    <div style={{ fontSize: '28px', fontWeight: '900', color: bestSki.matchScore >= 85 ? '#5eead4' : (bestSki.matchScore >= 70 ? '#93c5fd' : '#fde047'), lineHeight: 1.1 }}>
-                      {bestSki.matchScore}%
+                    <div style={{ fontSize: '28px', fontWeight: '900', color: activeTodaySki.matchScore >= 85 ? '#5eead4' : (activeTodaySki.matchScore >= 70 ? '#93c5fd' : '#fde047'), lineHeight: 1.1 }}>
+                      {activeTodaySki.matchScore}%
                     </div>
                   </div>
                 </div>
+
+                {isManualTodaySelection && bestSki && (
+                  <div style={{ background: 'rgba(255,255,255,0.08)', border: '1px solid rgba(255,255,255,0.18)', borderRadius: '12px', padding: '10px 12px', marginBottom: '12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                    <div style={{ fontSize: '12px', color: '#e2e8f0', lineHeight: 1.35 }}>
+                      Best treff er fortsatt <strong style={{ color: '#ffffff' }}>{formatSkiDisplayName(bestSki)}</strong> ({bestSki.matchScore}%).
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => resetTodaySkiChoice('langrenn')}
+                      style={{ minHeight: '44px', background: '#ffffff', color: '#0c2941', border: 'none', padding: '8px 12px', borderRadius: '10px', fontSize: '12px', fontWeight: '800', cursor: 'pointer', whiteSpace: 'nowrap' }}
+                    >
+                      Bruk anbefalt par
+                    </button>
+                  </div>
+                )}
 
                 {/* GRUNN (KUN VED FLERE RELEVANTE PAR) */}
                 <div style={{ background: 'rgba(255, 255, 255, 0.06)', borderRadius: '14px', padding: '12px', marginBottom: '12px', border: '1px solid rgba(255, 255, 255, 0.1)' }}>
@@ -6725,18 +6951,18 @@ export default function Home() {
                     Grunnlag ({selectedSpot.name}, {weatherData.temp > 0 ? '+' : ''}{weatherData.temp}°C):
                   </div>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', fontSize: '13px' }}>
-                    {bestSki.reasons?.length === 0 && bestSki.warnings?.length === 0 && (
+                    {activeTodaySki.reasons?.length === 0 && activeTodaySki.warnings?.length === 0 && (
                       <div style={{ color: '#cbd5e1', fontSize: '12px' }}>
                         Ingen målinger eller «Bra på»/«Dårlig på»-valg passer dagens forhold ennå.
                       </div>
                     )}
-                    {bestSki.reasons?.map((reason, idx) => (
+                    {activeTodaySki.reasons?.map((reason, idx) => (
                       <div key={idx} style={{ display: 'flex', alignItems: 'flex-start', gap: '7px', color: '#f8fafc' }}>
                         <Check size={14} color="#5eead4" style={{ flexShrink: 0, marginTop: '2px' }} />
                         <span>{reason}</span>
                       </div>
                     ))}
-                    {bestSki.warnings?.map((warn, idx) => (
+                    {activeTodaySki.warnings?.map((warn, idx) => (
                       <div key={idx} style={{ display: 'flex', alignItems: 'flex-start', gap: '7px', color: '#fef08a' }}>
                         <AlertTriangle size={14} color="#fde047" style={{ flexShrink: 0, marginTop: '2px' }} />
                         <span>{warn}</span>
@@ -6744,17 +6970,17 @@ export default function Home() {
                     ))}
                   </div>
                   <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', marginTop: '10px', paddingTop: '8px', borderTop: '1px solid rgba(255, 255, 255, 0.1)', fontSize: '12px', color: '#cbd5e1' }}>
-                    <span>HBW: <strong style={{ color: '#fff' }}>{bestSki.hbw !== null && bestSki.hbw !== undefined && bestSki.hbw !== "" ? `${bestSki.hbw} mm` : 'Ikke målt'}</strong></span>
-                    <span>FBW: <strong style={{ color: '#fff' }}>{bestSki.fbw !== null && bestSki.fbw !== undefined && bestSki.fbw !== "" ? `${bestSki.fbw} mm` : 'Ikke målt'}</strong></span>
-                    <span>Binding: <strong style={{ color: '#5eead4' }}>{bestSki.bindingRecommendation}</strong></span>
+                    <span>HBW: <strong style={{ color: '#fff' }}>{activeTodaySki.hbw !== null && activeTodaySki.hbw !== undefined && activeTodaySki.hbw !== "" ? `${activeTodaySki.hbw} mm` : 'Ikke målt'}</strong></span>
+                    <span>FBW: <strong style={{ color: '#fff' }}>{activeTodaySki.fbw !== null && activeTodaySki.fbw !== undefined && activeTodaySki.fbw !== "" ? `${activeTodaySki.fbw} mm` : 'Ikke målt'}</strong></span>
+                    <span>Binding: <strong style={{ color: '#5eead4' }}>{activeTodaySki.bindingRecommendation}</strong></span>
                   </div>
-                  <ExperienceInsightCard insight={bestSki.experienceInsight} ski={bestSki} variant="dark" />
+                  <ExperienceInsightCard insight={activeTodaySki.experienceInsight} ski={activeTodaySki} variant="dark" />
                 </div>
 
                 <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                   <button
                     type="button"
-                    onClick={() => { setSelectedSkiId(bestSki.id); setView("detail"); }}
+                    onClick={() => { setSelectedSkiId(activeTodaySki.id); setView("detail"); }}
                     style={{ flex: 1, minHeight: '44px', background: '#0d9488', color: '#ffffff', border: 'none', padding: '10px 16px', borderRadius: '12px', fontWeight: '700', fontSize: '14px', cursor: 'pointer' }}
                   >
                     Se detaljer & logg
@@ -6773,24 +6999,57 @@ export default function Home() {
             {/* RANGERING (KUN VED FLERE RELEVANTE PAR) */}
             {isWeatherReady && hasMultipleCandidates && (
               <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '18px', padding: '14px' }}>
-                <div style={{ fontSize: '15px', fontWeight: '800', marginBottom: '10px', color: '#0f172a' }}>
-                  Rangering ({rankedSkis.length} par)
+                <div style={{ fontSize: '15px', fontWeight: '800', marginBottom: '10px', color: '#0f172a', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <span>Rangering ({rankedSkis.length} par)</span>
+                  {isManualTodaySelection && (
+                    <button
+                      type="button"
+                      onClick={() => resetTodaySkiChoice('langrenn')}
+                      style={{ minHeight: '36px', background: '#f0f9ff', border: '1px solid #bae6fd', color: '#0369a1', borderRadius: '9px', padding: '5px 10px', fontSize: '12px', fontWeight: '700', cursor: 'pointer' }}
+                    >
+                      Bruk anbefalt par
+                    </button>
+                  )}
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                   {rankedSkis.map((ski, index) => {
-                    const isTop = index === 0;
+                    const isBestMatch = index === 0;
+                    const isSelectedToday = activeTodaySki?.id === ski.id;
                     return (
                       <div
                         key={ski.id}
-                        style={{ width: '100%', boxSizing: 'border-box', background: isTop ? '#f0fdf4' : '#f8fafc', border: isTop ? '1.5px solid #22c55e' : '1px solid #e2e8f0', borderRadius: '14px', padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: '4px' }}
+                        style={{
+                          width: '100%',
+                          boxSizing: 'border-box',
+                          background: isSelectedToday ? '#f0fdfa' : (isBestMatch ? '#f0fdf4' : '#f8fafc'),
+                          border: isSelectedToday ? '2px solid #0d9488' : (isBestMatch ? '1.5px solid #22c55e' : '1px solid #e2e8f0'),
+                          borderRadius: '14px',
+                          padding: '10px 12px',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '8px'
+                        }}
                       >
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' }}>
+                          {isSelectedToday && (
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#0d9488', color: '#ffffff', padding: '2px 8px', borderRadius: '7px', fontSize: '11px', fontWeight: '800' }}>
+                              <Check size={12} />
+                              <span>Valgt i dag</span>
+                            </span>
+                          )}
+                          {isBestMatch && (
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#dcfce7', color: '#166534', border: '1px solid #bbf7d0', padding: '2px 8px', borderRadius: '7px', fontSize: '11px', fontWeight: '800' }}>
+                              <span>Best treff</span>
+                            </span>
+                          )}
+                        </div>
                         <button
                           type="button"
                           onClick={() => { setSelectedSkiId(ski.id); setView("detail"); }}
                           style={{ textAlign: 'left', width: '100%', minHeight: '44px', background: 'transparent', border: 'none', padding: 0, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', cursor: 'pointer' }}
                         >
                           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
-                            <span style={{ width: '30px', height: '30px', borderRadius: '10px', background: isTop ? '#16a34a' : '#cbd5e1', color: isTop ? '#ffffff' : '#0f172a', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: '900', fontSize: '13px', flexShrink: 0 }}>
+                            <span style={{ width: '30px', height: '30px', borderRadius: '10px', background: isBestMatch ? '#16a34a' : (isSelectedToday ? '#0d9488' : '#cbd5e1'), color: isBestMatch || isSelectedToday ? '#ffffff' : '#0f172a', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: '900', fontSize: '13px', flexShrink: 0 }}>
                               {index + 1}
                             </span>
                             <div style={{ minWidth: 0 }}>
@@ -6808,6 +7067,25 @@ export default function Home() {
                             </span>
                           )}
                         </button>
+                        {!isSelectedToday && (
+                          <button
+                            type="button"
+                            onClick={() => (isBestMatch ? resetTodaySkiChoice('langrenn') : selectTodaySki('langrenn', ski.id))}
+                            style={{
+                              width: '100%',
+                              minHeight: '44px',
+                              borderRadius: '10px',
+                              border: isBestMatch ? '1px solid #0d9488' : '1px solid #bae6fd',
+                              background: isBestMatch ? '#ffffff' : '#f0f9ff',
+                              color: isBestMatch ? '#0f766e' : '#0369a1',
+                              fontSize: '13px',
+                              fontWeight: '800',
+                              cursor: 'pointer'
+                            }}
+                          >
+                            {isBestMatch ? 'Bruk anbefalt par' : 'Velg dette paret'}
+                          </button>
+                        )}
                         <ExperienceInsightCard insight={ski.experienceInsight} ski={ski} variant="light" />
                       </div>
                     );
@@ -6816,13 +7094,23 @@ export default function Home() {
               </div>
             )}
 
-            {/* SMØRING + INNGANG TIL MIN SMØREBOD */}
-            {isWeatherReady && weatherData && (
-              <div style={{ background: '#ffffff', border: '1.5px solid #bae6fd', borderRadius: '18px', padding: '16px' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '12px' }}>
-                  <h3 style={{ margin: 0, fontSize: '16px', fontWeight: '800' }}>
-                    Smøring ({weatherData.temp > 0 ? '+' : ''}{weatherData.temp}°C)
-                  </h3>
+            {/* SMØRETIPS FOR VALGT PAR + INNGANG TIL MIN SMØREBOD */}
+            {activeTodaySki && (
+              <div
+                key={todayWaxAdvice.selectionStamp}
+                style={{ background: '#ffffff', border: '1.5px solid #bae6fd', borderRadius: '18px', padding: '16px', display: 'flex', flexDirection: 'column', gap: '12px' }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <div style={{ minWidth: 0, flex: '1 1 200px' }}>
+                    <h3 style={{ margin: 0, fontSize: '16px', fontWeight: '800', color: '#0c2941', overflowWrap: 'anywhere' }}>
+                      {todayWaxAdvice.title}
+                    </h3>
+                    {isWeatherReady && weatherData && (
+                      <div style={{ fontSize: '12px', color: '#64748b', marginTop: '2px' }}>
+                        {activeTodaySki.type} · {weatherData.temp > 0 ? '+' : ''}{weatherData.temp}°C{typeof weatherData.humidity === 'number' ? ` · ${weatherData.humidity}% fukt` : ''}
+                      </div>
+                    )}
+                  </div>
                   <button
                     type="button"
                     onClick={() => openPreppFrom("recommender")}
@@ -6833,16 +7121,64 @@ export default function Home() {
                   </button>
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px' }}>
-                  <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '14px', padding: '12px' }}>
-                    <div style={{ fontSize: '11px', fontWeight: '800', color: '#166534', marginBottom: '4px' }}>FESTESMØRING / KLISTER</div>
-                    <div style={{ fontSize: '14px', fontWeight: '700', color: '#0f172a' }}>{waxAdvice.kick}</div>
+                {todayWaxAdvice.hasWeather && (
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px' }}>
+                    {todayWaxAdvice.primarySection && (
+                      <div
+                        style={{
+                          background: todayWaxAdvice.primarySection.variant === 'skin' ? '#f0fdfa' : '#f0fdf4',
+                          border: `1px solid ${todayWaxAdvice.primarySection.variant === 'skin' ? '#99f6e4' : '#bbf7d0'}`,
+                          borderRadius: '14px',
+                          padding: '12px'
+                        }}
+                      >
+                        <div
+                          style={{
+                            fontSize: '11px',
+                            fontWeight: '800',
+                            color: todayWaxAdvice.primarySection.variant === 'skin' ? '#0f766e' : '#166534',
+                            marginBottom: '4px'
+                          }}
+                        >
+                          {todayWaxAdvice.primarySection.label}
+                        </div>
+                        <div style={{ fontSize: '14px', fontWeight: '700', color: '#0f172a', lineHeight: 1.4 }}>
+                          {todayWaxAdvice.primarySection.text}
+                        </div>
+                      </div>
+                    )}
+                    {todayWaxAdvice.glideSection && (
+                      <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: '14px', padding: '12px' }}>
+                        <div style={{ fontSize: '11px', fontWeight: '800', color: '#1e40af', marginBottom: '4px' }}>
+                          {todayWaxAdvice.glideSection.label}
+                        </div>
+                        <div style={{ fontSize: '14px', fontWeight: '700', color: '#0f172a', lineHeight: 1.4 }}>
+                          {todayWaxAdvice.glideSection.text}
+                        </div>
+                      </div>
+                    )}
                   </div>
-                  <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: '14px', padding: '12px' }}>
-                    <div style={{ fontSize: '11px', fontWeight: '800', color: '#1e40af', marginBottom: '4px' }}>GLIDER & RILL</div>
-                    <div style={{ fontSize: '14px', fontWeight: '700', color: '#0f172a' }}>{waxAdvice.glide}</div>
+                )}
+
+                {todayWaxAdvice.pairNotes.length > 0 && (
+                  <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '12px', padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: '3px', fontSize: '12px', color: '#334155' }}>
+                    {todayWaxAdvice.pairNotes.map((note, idx) => (
+                      <div key={idx}>{note}</div>
+                    ))}
                   </div>
-                </div>
+                )}
+
+                {todayWaxAdvice.missingBasis.length > 0 && (
+                  <div style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '12px', padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: '3px', fontSize: '12px', color: '#78350f' }}>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontWeight: '800', fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.02em' }}>
+                      <Info size={13} />
+                      <span>Manglende grunnlag</span>
+                    </div>
+                    {todayWaxAdvice.missingBasis.map((msg, idx) => (
+                      <div key={idx}>{msg}</div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
             </>}
